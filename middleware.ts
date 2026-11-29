@@ -20,6 +20,15 @@ export function middleware(request: NextRequest) {
     return NextResponse.next()
   }
 
+  // Machine-to-machine: the daily Meta-sync route is hit by Cloud Scheduler,
+  // which has no session cookie. Let it through ONLY when it presents the
+  // shared-secret header — the route itself then verifies the secret's VALUE
+  // (this Edge gate can only check presence). Everything else on /api still
+  // needs a session.
+  if (pathname === '/api/sync-meta' && request.headers.get('x-sync-secret')) {
+    return NextResponse.next()
+  }
+
   // Check for auth session token (next-auth stores it as a cookie).
   // NOTE: this is a cookie-PRESENCE gate (Edge runtime — no crypto verification
   // here). Mutating API routes ALSO verify the session server-side via

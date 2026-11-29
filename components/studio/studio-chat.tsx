@@ -21,10 +21,10 @@ import {
   Loader2,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
-import type { ChatMessage } from "./studio-shared"
+import { feedbackKey, type ChatMessage } from "./studio-shared"
 
 // ── Derive display fields from any of the result shapes the API returns ──────
-function deriveDisplay(result: any, variantIdx: number) {
+export function deriveDisplay(result: any, variantIdx: number) {
   const variants: any[] = result?.variants || []
   const hasVariants = variants.length > 0
   const activeVariant = hasVariants ? variants[variantIdx] || variants[0] : null
@@ -64,23 +64,15 @@ function deriveDisplay(result: any, variantIdx: number) {
   return { variants, hasVariants, activeVariant, imageUrl, headline, hookText, bodyText, ctaText, scoreNum, tier, fileName, engine, gated, verification }
 }
 
-function scoreColor(n: number | null): string {
-  if (n == null) return "var(--muted-foreground)"
-  if (n >= 9) return "#10b981"
-  if (n >= 8) return "var(--primary)"
-  if (n >= 7) return "#f59e0b"
-  return "#ef4444"
-}
-
 interface AssistantMessageProps {
   message: ChatMessage
   saved: boolean
   isSaving: boolean
   onSave: (m: ChatMessage) => void
   onExport: (url: string, name: string) => void
-  onExpand: (url: string, title: string) => void
+  onExpandCreative: (m: ChatMessage) => void
   feedbackState: Record<string, "like" | "dislike" | null>
-  onFeedback: (variantId: string, fb: "like" | "dislike") => void
+  onFeedback: (m: ChatMessage, fb: "like" | "dislike") => void
 }
 
 function AssistantMessage({
@@ -89,7 +81,7 @@ function AssistantMessage({
   isSaving,
   onSave,
   onExport,
-  onExpand,
+  onExpandCreative,
   feedbackState,
   onFeedback,
 }: AssistantMessageProps) {
@@ -127,9 +119,11 @@ function AssistantMessage({
     )
   }
 
-  // Feedback shows for EVERY creative — restored-from-History turns have no
-  // variant array, so fall back to the creativeId/message id for the key.
-  const fbId = d.activeVariant?.id || message.creativeId || message.id
+  // Feedback shows for EVERY creative. Key by the stable per-creative id
+  // (creativeId) so each generated image keeps its OWN like/dislike — variant
+  // ids repeat across generations (e.g. "enhanced-1"), which would otherwise
+  // link every creative's feedback together.
+  const fbId = feedbackKey(message)
   const fb = feedbackState[fbId] ?? null
 
   return (
@@ -212,7 +206,7 @@ function AssistantMessage({
             <ActionButton
               icon={Maximize2}
               label="Expand"
-              onClick={() => shownImage && onExpand(shownImage, d.headline)}
+              onClick={() => shownImage && onExpandCreative(message)}
               disabled={!shownImage}
             />
             <span className="flex-1" />
@@ -220,7 +214,7 @@ function AssistantMessage({
               <>
                 <button
                   type="button"
-                  onClick={() => onFeedback(fbId, "like")}
+                  onClick={() => onFeedback(message, "like")}
                   className={cn(
                     "grid h-8 w-8 place-items-center rounded-lg transition-colors",
                     fb === "like" ? "bg-emerald-500/15 text-emerald-500" : "text-muted-foreground hover:bg-muted hover:text-emerald-500"
@@ -232,7 +226,7 @@ function AssistantMessage({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onFeedback(fbId, "dislike")}
+                  onClick={() => onFeedback(message, "dislike")}
                   className={cn(
                     "grid h-8 w-8 place-items-center rounded-lg transition-colors",
                     fb === "dislike" ? "bg-rose-500/15 text-rose-500" : "text-muted-foreground hover:bg-muted hover:text-rose-500"
@@ -246,19 +240,11 @@ function AssistantMessage({
             )}
           </div>
 
-          {/* Pipeline chips: engine · compliance gate · agent-5 QA verdict */}
-          {(d.engine || d.gated || d.verification) && (
+          {/* Pipeline chips: compliance gate · agent-5 QA verdict. The engine
+              badge ("AI Image"/"Design Engine") was removed — internal detail,
+              noise for the user. */}
+          {(d.gated || d.verification) && (
             <div className="flex flex-wrap items-center gap-1.5 border-t border-border px-3.5 py-2">
-              {d.engine && (
-                <span className={cn(
-                  "rounded-full border px-2 py-0.5 text-[10px] font-semibold",
-                  d.engine === "template"
-                    ? "border-cyan-500/30 bg-cyan-500/10 text-cyan-400"
-                    : "border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-400"
-                )}>
-                  {d.engine === "template" ? "Design Engine" : "AI Image"}
-                </span>
-              )}
               {Array.isArray(d.gated) && d.gated.length > 0 && (
                 <span
                   className="rounded-full border border-orange-500/30 bg-orange-500/10 px-2 py-0.5 text-[10px] font-semibold text-orange-400"
@@ -279,25 +265,9 @@ function AssistantMessage({
             </div>
           )}
 
-          {/* Score — relocated from the image overlay to below the creative,
-              in place of the removed headline/description content. */}
-          {d.scoreNum != null && (
-            <div className="flex items-center justify-between border-t border-border px-3.5 py-2.5">
-              <span className="text-xs font-medium text-muted-foreground">Creative score</span>
-              <span
-                className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-bold tabular-nums"
-                style={{
-                  color: scoreColor(d.scoreNum),
-                  borderColor: `color-mix(in oklab, ${scoreColor(d.scoreNum)} 35%, transparent)`,
-                  background: `color-mix(in oklab, ${scoreColor(d.scoreNum)} 12%, var(--card))`,
-                }}
-                title="Creative score"
-              >
-                {d.scoreNum.toFixed(1)}
-                <span className="opacity-50">/10</span>
-              </span>
-            </div>
-          )}
+          {/* Creative-score row removed: the pipeline emits a hardcoded 9.0
+              placeholder for direct-mode creatives (route: "placeholder —
+              unscored"), so displaying it was misleading. */}
         </div>
       </div>
     </div>
@@ -477,8 +447,9 @@ interface StudioChatThreadProps {
   onSave: (m: ChatMessage) => void
   onExport: (url: string, name: string) => void
   onExpand: (url: string, title: string) => void
+  onExpandCreative: (m: ChatMessage) => void
   feedbackState: Record<string, "like" | "dislike" | null>
-  onFeedback: (variantId: string, fb: "like" | "dislike") => void
+  onFeedback: (m: ChatMessage, fb: "like" | "dislike") => void
 }
 
 export function StudioChatThread({
@@ -494,6 +465,7 @@ export function StudioChatThread({
   onSave,
   onExport,
   onExpand,
+  onExpandCreative,
   feedbackState,
   onFeedback,
 }: StudioChatThreadProps) {
@@ -524,7 +496,7 @@ export function StudioChatThread({
             isSaving={isSaving}
             onSave={onSave}
             onExport={onExport}
-            onExpand={onExpand}
+            onExpandCreative={onExpandCreative}
             feedbackState={feedbackState}
             onFeedback={onFeedback}
           />

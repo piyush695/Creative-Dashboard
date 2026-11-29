@@ -44,7 +44,7 @@ Brand: Hola Prime — a premium prop trading / funded trader firm. Brand belief 
 CTA: short action phrase from this approved set — "Buy Challenge", "Start Challenge", "Get Funded", "Claim Offer", "Join Now", "Take The Challenge", "Prove Your Edge", "Unlock Funding", "Start Trading Today", "Begin Evaluation", "Scale With Hola Prime". Default when unsure: "Buy Challenge". NEVER generic: "Start Now", "Get Started", "Learn More", "Shop Now", "Sign Up".
 Style: premium black or dark-gradient base · clean white typography · purple glow / halo accents (Hola Prime identity) · cyan/blue CTA button · glassmorphism, subtle shadows, refined depth · fintech-grade polish.
 Positioning language (qualitative only — figures come ONLY from the user's brief): trade our capital · prove your edge · built for serious traders · trader-first rules · transparent evaluation · fast payouts.
-Brand frame (ALL composited in post — never draw any of them): hola prime logo top-left; WE ARE TRADERS badge top-right; Trustpilot badge bottom-left; "Independently Reviewed By Deloitte." bottom-right.
+Brand frame (ALL composited in post — never draw any of them): hola prime logo top-left; WE ARE TRADERS badge top-right; Trustpilot badge bottom-left. Never mention or draw Deloitte anywhere.
 Legal disclaimer (composited verbatim, tiny, bottom — NEVER replace with "Terms apply"): "HOLA PRIME PROVIDES DEMO ACCOUNTS WITH FICTITIOUS FUNDS FOR SIMULATED TRADING PURPOSES ONLY. CLIENTS MAY EARN MONETARY REWARDS BASED ON THEIR PERFORMANCE THROUGH SUCH DEMO HOLA PRIME ACCOUNTS."
 === END BRAND ===
 `;
@@ -67,6 +67,8 @@ const CREATIVE_DIRECTIONS: Array<{ format: string; accent: string; vibe: string 
   { format: 'L. COMMUNITY / MOVEMENT — group of funded traders, leaderboard, social proof wall, review grid', accent: 'midnight navy + white + Trustpilot green accent', vibe: 'trust, social proof, brand credibility' },
   { format: 'M. TRADER-FIRST BRAND — minimal premium brand statement, clean editorial layout, founder-style trust frame', accent: 'monochrome black/white with one blue accent', vibe: 'brand trust, differentiation, retargeting' },
   { format: 'N. ZERO PAYOUT DENIAL — official stamp, shield badge, payout approval seal, secure payout vault', accent: 'black + silver + emerald trust accent', vibe: 'payout trust and credibility (copy must use the exact approved wording "Zero Payout Denials")' },
+  { format: 'O. TRADER MEME — a self-aware, RELATABLE meme concept: a "POV:" moment, a "nobody / prop traders:" beat, an exaggerated relatable trader situation (checking a payout at 3am, quitting the 9-5, the 1-hour-payout reaction). Bold caption energy, culturally current, genuinely funny but on-brand — NEVER cringe, NEVER mocking traders, NEVER a fake screenshot. The humour sells the relief/desire.', accent: 'black + one vivid pop colour (yellow/cyan/magenta) + white', vibe: 'relatability, shareability, thumb-stopping humour, top-of-funnel reach' },
+  { format: 'P. FINTECH UI — a sleek modern fintech PRODUCT aesthetic: a live payout dashboard, glassmorphism app panels, a data-viz balance card, a trading terminal or app notification, rendered like a premium product shot (no readable numbers/labels). Clean, credible, "this is real software" energy.', accent: 'deep navy/near-black + neon cyan + electric blue + white', vibe: 'credibility, product trust, modern fintech positioning, the live-dashboard proof' },
 ];
 
 // The team's 12 HOOK TYPES for the best-of-N panel — the lens each candidate
@@ -106,7 +108,7 @@ const _recentFamilies: string[] = [];
 function familyOf(format: string): string {
   // Each concept family IS its own rotation unit, keyed by its letter (A–N) —
   // the methodology mandates a different family from the previous creative.
-  const m = (format || '').match(/^([A-N])\./);
+  const m = (format || '').match(/^([A-P])\./);
   return m ? m[1] : 'X';
 }
 function recordFamily(format?: string) {
@@ -145,6 +147,10 @@ export interface EnhanceOptions {
    *  literal subject + action: the brief may art-direct it but never replace it
    *  with an object/receipt/screen concept. Pass the user's scene description. */
   subjectLock?: string;
+  /** A FRESH, current prop-trading angle (from server/ai-studio/trends.ts) woven
+   *  into the concept so the creative feels relatable to what traders care about
+   *  right now. Rotated per generation; the gate still strips any unsourced claim. */
+  trendContext?: string;
 }
 
 export interface OverlayText {
@@ -211,7 +217,7 @@ THE METHOD, IN ORDER:
 
 4. VISUAL HIERARCHY & DESIGN: mobile-first; ONE dominant focal point; high contrast; strong negative space (remove elements until the composition would break); the headline must be the most dominant text and the CTA the strongest action element; text under ~30% of the image; use glow, gradients, UI panels, badges and depth carefully; premium fintech polish (glassmorphism, subtle shadows, smooth lighting); candlestick charts as subtle texture unless the chart IS the concept. Hola Prime style: premium black/dark-gradient base, clean white typography, purple glow/halo identity accents, cyan/blue CTA.
 
-5. COMPLIANCE (a structural gate strips violations — but write clean the first time): every figure, price, %, code, step-count and rating comes ONLY from the user's brief or the approved brand facts, with EXACT approved wording ("Zero Payout Denials", "Up To 95% Rewards", "1-Hour Payouts", "Trustpilot 4.6", "Independently Reviewed by Deloitte", "50K+ traders"). Never guaranteed-income, never "risk-free", never fake proof, never unrealistic lifestyle promises. Aspirational but responsible: "trade our capital", "prove your edge", "built for serious traders".
+5. COMPLIANCE (a structural gate strips violations — but write clean the first time): every figure, price, %, code, step-count and rating comes ONLY from the user's brief or the approved brand facts, with EXACT approved wording ("Zero Payout Denials", "Up To 95% Rewards", "1-Hour Payouts", "Trustpilot 4.6", "50K+ traders"). Never mention Deloitte. Never guaranteed-income, never "risk-free", never fake proof, never unrealistic lifestyle promises. Aspirational but responsible: "trade our capital", "prove your edge", "built for serious traders".
 
 6. DISTINCTIVENESS CHECK: vs the previous creative, change at least 6 of: hook style · headline structure · visual metaphor · background style · layout composition · color palette · typography style · CTA wording · proof element · emotional trigger. The assigned concept family + hook type enforce rotation — commit to them 100%.
 
@@ -278,6 +284,14 @@ function buildUserMessage(
     ? `\nASSIGNED ANGLE (your creative lens for THIS concept — commit 100%):\n${angle}\n`
     : '';
 
+  // FRESH TREND LENS — a current, rotating prop-trading angle so the creative
+  // feels relatable to what traders care about RIGHT NOW (not generic "get
+  // funded" copy). Shapes the hook/headline/emotion; the claim gate still
+  // strips anything unsourced, so this can never introduce an invented figure.
+  const trendBlock = opts.trendContext
+    ? `\nCURRENT INDUSTRY ANGLE (make this creative feel FRESH and instantly RELATABLE to a trader scrolling today — weave it into the concept, hook and headline; rewrite the tone in your own words; invent NO numbers):\n${opts.trendContext}\n`
+    : '';
+
   const directionBlock = `
 ASSIGNED CREATIVE DIRECTION (commit to THIS unless the user's request clearly names a different format):
 - Format / concept: ${direction.format}
@@ -298,7 +312,7 @@ The image MUST literally depict this human subject and action as the frame-filli
 """
 ${userPrompt}
 """${toneLine}${logoLine}${subjectLockBlock}
-${angleBlock}${directionBlock}
+${angleBlock}${trendBlock}${directionBlock}
 ${effectiveBrand(opts)}
 
 Produce the JSON. Make it scroll-stopping and emotional, not a generic info-card. The imagePrompt must be specific enough that the image model produces a finished, premium ad on the first try.`;

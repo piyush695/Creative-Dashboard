@@ -32,6 +32,44 @@ export const ACCENTS: Record<string, string> = {
   magenta: '#C42AC4',
 };
 
+// Extra vivid colour synonyms (map to the nearest ACCENTS hex) + neutral
+// background tones. Used by parseBriefColors so the PROMPT — not the rotated
+// style kit — decides the palette whenever the brief names a colour.
+const COLOR_SYNONYMS: Record<string, string> = {
+  ...ACCENTS,
+  violet: ACCENTS.purple, lavender: ACCENTS.purple, indigo: ACCENTS.purple,
+  emerald: ACCENTS.green, lime: ACCENTS.green,
+  crimson: ACCENTS.red, scarlet: ACCENTS.red, maroon: ACCENTS.red,
+  yellow: '#F5C518', pink: ACCENTS.magenta, turquoise: ACCENTS.teal,
+};
+const BG_TONE_WORDS = ['charcoal', 'graphite', 'slate', 'grey', 'gray', 'navy', 'silver', 'black', 'white'];
+
+/**
+ * Extract the palette a brief EXPLICITLY asks for, so it overrides the rotated
+ * kit. Picks the first-mentioned vivid colour as the accent (drives eyebrow /
+ * hero number / CTA) and collects neutral tones (grey/charcoal/navy) for the
+ * plate. Returns nothing when the brief names no colour (kit rotation stays in
+ * charge — that's the intended variety path). `platePhrase` is fed to the AI
+ * plate prompt so the generated background actually matches.
+ */
+export function parseBriefColors(prompt: string): { accentName?: string; accentHex?: string; bgTones: string[]; platePhrase?: string } {
+  const p = (prompt || '').toLowerCase();
+  // Prefer an explicit "colour(s)/color(s):" directive line if the brief has one.
+  const scope = p.match(/colou?rs?\s*[:\-]\s*([^\n.]+)/)?.[1] || p;
+  let accentName: string | undefined, accentHex: string | undefined, bestIdx = Infinity;
+  for (const [name, hex] of Object.entries(COLOR_SYNONYMS)) {
+    const idx = scope.search(new RegExp(`\\b${name}\\b`));
+    if (idx >= 0 && idx < bestIdx) { bestIdx = idx; accentName = name; accentHex = hex; }
+  }
+  const bgTones = BG_TONE_WORDS.filter((t) => new RegExp(`\\b${t}\\b`).test(scope));
+  if (!accentName && !bgTones.length) return { bgTones: [] };
+  const toneStr = bgTones.filter((t) => t !== 'black').join(' and ');
+  const platePhrase = accentName
+    ? `dominant deep ${accentName}${toneStr ? ` with cool ${toneStr} tones` : ''} and a soft ${accentName} glow; keep it deep and premium (not pale)`
+    : `dominant deep ${toneStr} tones, premium and moody`;
+  return { accentName, accentHex, bgTones, platePhrase };
+}
+
 export const DISCLAIMER =
   'HOLA PRIME PROVIDES DEMO ACCOUNTS WITH FICTITIOUS FUNDS FOR SIMULATED TRADING PURPOSES ONLY. ' +
   'CLIENTS MAY EARN MONETARY REWARDS BASED ON THEIR PERFORMANCE THROUGH SUCH DEMO HOLA PRIME ACCOUNTS.';
@@ -148,13 +186,8 @@ export function brandFurniture(o: FurnitureOpts): string {
     parts.push(T(sx + 6, tpY + star * 0.35, '4.6', Math.round(star * 1.05), { fill: ink, weight: 700 }));
   }
 
-  // Independently Reviewed By Deloitte. — bottom-right (fallback; non-overlapping)
-  if (!o.assets?.deloitte) {
-    const dSize = Math.round(star * 1.1);
-    const delW = Math.round('Deloitte.'.length * dSize * 0.58);
-    parts.push(T(W - pad, tpY + star * 0.35, 'Deloitte.', dSize, { anchor: 'end', fill: ink, weight: 800 }));
-    parts.push(T(W - pad - delW - Math.round(star * 0.6), tpY + star * 0.3, 'Independently Reviewed By', Math.round(star * 0.72), { anchor: 'end', fill: ink, weight: 400, opacity: 0.82 }));
-  }
+  // Deloitte mark REMOVED per 2026-07-13 request — do not re-add.
+  // (Was: "Independently Reviewed By Deloitte." text fallback, bottom-right.)
 
   // Disclaimer — bottom center, tiny
   const disc = o.disclaimer || DISCLAIMER;

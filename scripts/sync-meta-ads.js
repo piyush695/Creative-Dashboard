@@ -29,11 +29,17 @@ const crypto = require('crypto');
 const { MongoClient } = require('mongodb');
 
 // ─── Minimal .env loader (matches scripts/check-meta-api-access.js) ───
+// On Cloud Run there is no .env file — env vars are injected — so a missing
+// file is fine there (we fall back to process.env below). Only a CLI run on a
+// dev box with no .env at all is treated as fatal.
 function loadEnv() {
   const envPath = path.resolve(__dirname, '..', '.env');
   if (!fs.existsSync(envPath)) {
-    console.error('[sync] No .env found at', envPath);
-    process.exit(1);
+    if (!process.env.MONGODB_URI) {
+      console.error('[sync] No .env found at', envPath);
+      process.exit(1);
+    }
+    return {};
   }
   const text = fs.readFileSync(envPath, 'utf8');
   const env = {};
@@ -64,8 +70,11 @@ const CLOUDINARY_API_SECRET = env.CLOUDINARY_API_SECRET || process.env.CLOUDINAR
 const CLOUDINARY_FOLDER = 'meta_ads';
 const cloudinaryConfigured = Boolean(CLOUDINARY_CLOUD_NAME && CLOUDINARY_API_KEY && CLOUDINARY_API_SECRET);
 
-if (!TOKEN) { console.error('[sync] META_ACCESS_TOKEN missing in .env'); process.exit(1); }
-if (!MONGO_URI) { console.error('[sync] MONGODB_URI missing in .env'); process.exit(1); }
+// Whether we're being driven from the CLI (node scripts/sync-meta-ads.js) or
+// imported by the daily-sync API route. Imported mode must never process.exit.
+const IS_CLI = require.main === module;
+if (!TOKEN) { console.error('[sync] META_ACCESS_TOKEN missing in .env'); if (IS_CLI) process.exit(1); }
+if (!MONGO_URI) { console.error('[sync] MONGODB_URI missing in .env'); if (IS_CLI) process.exit(1); }
 
 // ─── CLI args ───
 function parseArgs() {
@@ -531,8 +540,11 @@ async function syncAccount(coll, account, opts) {
 }
 
 // ─── Main ───
-async function main() {
-  const opts = parseArgs();
+async function main(optsOverride) {
+  // CLI: parse argv. Imported (daily-sync route): caller passes opts directly.
+  const opts = optsOverride
+    ? { accounts: null, statuses: ['ACTIVE', 'PAUSED', 'ARCHIVED'], limit: 25, maxAdsPerAccount: null, dryRun: false, ...optsOverride }
+    : parseArgs();
 
   console.log('═══════════════════════════════════════════════════════════════');
   console.log('  META SYNC — full backfill into creative_data');
@@ -553,7 +565,8 @@ async function main() {
     accounts = await fetchAdAccounts();
   } catch (err) {
     console.error(`✗ Could not list ad accounts: ${err.message}`);
-    process.exit(2);
+    if (IS_CLI) process.exit(2);
+    throw new Error(`Could not list ad accounts: ${err.message}`);
   }
   console.log(`Found ${accounts.length} ad account(s) visible to this token.`);
 
@@ -564,7 +577,8 @@ async function main() {
   }
   if (accounts.length === 0) {
     console.error('No accounts to sync. Exiting.');
-    process.exit(3);
+    if (IS_CLI) process.exit(3);
+    throw new Error('No accounts to sync');
   }
 
   // 2. Connect to Mongo
@@ -607,9 +621,23 @@ async function main() {
     console.log(`  Cloudinary:      uploaded ${cloudinaryStats.uploaded}, reused-from-DB ${cloudinaryStats.reusedFromDb}, reused-in-memory ${cloudinaryStats.reusedFromMemory}, failed ${cloudinaryStats.failed}`);
   }
   console.log('═══════════════════════════════════════════════════════════════');
+
+  return {
+    accounts: accounts.length,
+    seen: grandTotals.seen,
+    written: grandTotals.written,
+    errors: grandTotals.errors,
+    elapsedSeconds: elapsed,
+    cloudinary: cloudinaryConfigured ? { ...cloudinaryStats } : null,
+  };
 }
 
-main().catch((err) => {
-  console.error('\nFatal error:', err);
-  process.exit(99);
-});
+// Importable for the daily-sync API route (app/api/sync-meta/route.ts).
+module.exports = { runMetaSync: main };
+
+if (IS_CLI) {
+  main().catch((err) => {
+    console.error('\nFatal error:', err);
+    process.exit(99);
+  });
+}

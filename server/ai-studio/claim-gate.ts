@@ -44,7 +44,8 @@ export const APPROVED_BRAND_FACTS: string[] = [
   'reward payouts in under 1 hour on average since its launch',
   'Zero Payout Denials',
   'Up To 95% Rewards',                                   // exact — never "95% profit split"
-  'Independently Reviewed by Deloitte',
+  // 'Independently Reviewed by Deloitte' REMOVED per 2026-07-13 — Deloitte must
+  // not appear in creatives (badge composites removed too); do not re-add.
   '98.35% of withdrawals processed within one hour',
   'Trustpilot 4.6',
   '50K+ traders',

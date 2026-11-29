@@ -48,7 +48,8 @@ export async function compositeFurniture(baseBuffer: Buffer, o: { dark: boolean;
 
   await add('logo', Math.round(W * 0.175), 'topleft', pad, Math.round(H * 0.045));
   await add('trustpilot', Math.round(W * 0.22), 'left', pad, Math.round(H * 0.9));
-  await add('deloitte', Math.round(W * 0.28), 'right', W - pad, Math.round(H * 0.9));
+  // Deloitte badge REMOVED per 2026-07-13 request — do not re-add:
+  // await add('deloitte', Math.round(W * 0.28), 'right', W - pad, Math.round(H * 0.9));
   if (o.badge) await add('stamp', Math.round(W * 0.17), 'center', W - Math.round(W * 0.16), Math.round(H * 0.72));
 
   if (!items.length) return baseBuffer;

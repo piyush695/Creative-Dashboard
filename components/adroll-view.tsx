@@ -183,7 +183,7 @@ export default function AdrollView({
             buildMetrics={buildMetrics}
             fetchOverview={fetchAdrollOverview}
             fetchAdsPage={fetchAdrollAdsPage}
-            headerControls={dataSourceToggle}
+            // headerControls={dataSourceToggle} — commented out per 2026-07-13 (Historical/Live toggle hidden)
             bodyOverride={realtimeBody}
             fourthTab={{
                 id: "audiences",
