@@ -63,10 +63,12 @@ import { StudioComposer } from "@/components/studio/studio-composer"
 import { AttachmentModal } from "@/components/studio/attachment-modal"
 import { TopAdsModal } from "@/components/studio/top-ads-modal"
 import { StudioEmptyStage } from "@/components/studio/studio-empty-stage"
-import { StudioChatThread } from "@/components/studio/studio-chat"
+import { StudioChatThread, deriveDisplay } from "@/components/studio/studio-chat"
+import { StudioImageModal, type StudioImageItem } from "@/components/studio/studio-image-modal"
 import {
   kindOfFile,
   STYLE_DIRECTIVES,
+  feedbackKey,
   type StudioAttachment,
   type ChatMessage,
 } from "@/components/studio/studio-shared"
@@ -84,8 +86,23 @@ interface CreativeStudioViewProps {
 type ViewportMode = 'standby' | 'ad-details' | 'loading' | 'complete'
 type TopAdsStep = 'aspects' | 'generate' | 'results'
 
+// ── Cross-route session cache ────────────────────────────────────────────────
+// The Studio unmounts whenever the user navigates to another section (Analytics
+// → Meta/Google Ads etc.). Without this cache the in-progress chat + generation
+// vanish and returning opens a blank new chat (live complaint 2026-07-13).
+// Module scope survives client-side route changes; the generation's fetch
+// closure also survives, and its completion writes straight into this cache so
+// the finished creative is waiting when the user comes back. A full browser
+// reload still starts fresh — completed creatives are always in History.
+const studioSession: {
+  customMessages?: ChatMessage[]
+  tabStates?: any
+  activeMainTab?: string
+  feedbackState?: Record<string, 'like' | 'dislike' | null>
+} = {}
+
 export default function CreativeStudioView({ onClose, onHistoryChange, initialPrompt, initialResult, initialTab, initialGenOptions }: CreativeStudioViewProps) {
-  const [activeMainTab, setActiveMainTab] = useState<string>("custom")
+  const [activeMainTab, setActiveMainTab] = useState<string>(() => studioSession.activeMainTab || "custom")
   const [studioSubTab, setStudioSubTab] = useState<"image" | "video">("image")
   const [topAdsStep, setTopAdsStep] = useState<TopAdsStep>('aspects')
   const [tabStates, setTabStates] = useState<Record<string, {
@@ -95,7 +112,7 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
     progress: number;
     prompt: string;
     generationOptions?: any;
-  }>>({
+  }>>(() => studioSession.tabStates || {
     custom: { mode: 'standby', isGenerating: false, result: null, progress: 0, prompt: "" },
     'top-ads': { mode: 'standby', isGenerating: false, result: null, progress: 0, prompt: "" },
     studio: { mode: 'standby', isGenerating: false, result: null, progress: 0, prompt: "" },
@@ -153,8 +170,26 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [copiedText, setCopiedText] = useState(false)
   const [previewImagePopup, setPreviewImagePopup] = useState<{ url: string; title: string } | null>(null)
+  // Studio popup (generated-creative enlarge) — its own state so it stays
+  // independent of the shared/global EnlargedImageModal above. Holds the browsable
+  // list of generated creatives + the active index for Prev/Next navigation.
+  const [studioImagePopup, setStudioImagePopup] = useState<{ items: StudioImageItem[]; index: number } | null>(null)
+
+  // Open the Studio popup on a generated creative, seeded with every creative in
+  // the current chat so the user can browse them with Prev/Next in one popup.
+  const openCreativePopup = (message: ChatMessage) => {
+    const viewable = customMessages.filter(
+      (m) => m.role === "assistant" && !m.error && (deriveDisplay(m.result, 0).imageUrl || m.creativeId)
+    )
+    const items: StudioImageItem[] = viewable.map((m) => {
+      const d = deriveDisplay(m.result, 0)
+      return { url: d.imageUrl, title: d.headline, creativeId: m.creativeId }
+    })
+    const index = Math.max(0, viewable.findIndex((m) => m.id === message.id))
+    setStudioImagePopup({ items, index })
+  }
   const [selectedVariantIdx, setSelectedVariantIdx] = useState(0)
-  const [feedbackState, setFeedbackState] = useState<Record<string, 'like' | 'dislike' | null>>({})
+  const [feedbackState, setFeedbackState] = useState<Record<string, 'like' | 'dislike' | null>>(() => studioSession.feedbackState || {})
   const [isLearning, setIsLearning] = useState(false)
 
   // ── History & Previous Creatives ──
@@ -180,6 +215,9 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
   // ── Direct mode: bypass brief generation + text overlay, send prompt straight to image model ──
   // Default ON for the Custom tab — gives the user full control over what the image model sees.
   const [directMode, setDirectMode] = useState<boolean>(true)
+  // Premium 3D ON by default (2026-07-13 request) — the agency-grade one-shot
+  // look is the house standard; users can still toggle it off per generation.
+  const [premium3d, setPremium3d] = useState<boolean>(true)
 
   // ── Composer (chat-conversation redesign): attachments + generation options ──
   const [attachments, setAttachments] = useState<StudioAttachment[]>([])
@@ -193,7 +231,25 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
   // ── Custom-tab chat thread: an accumulating conversation of user prompts and
   // assistant creative responses (user right, AI left). Built on top of the
   // existing generation pipeline — each turn is appended as a message. ──
-  const [customMessages, setCustomMessages] = useState<ChatMessage[]>([])
+  const [customMessages, setCustomMessages] = useState<ChatMessage[]>(() => studioSession.customMessages || [])
+
+  // Keep the cross-route session cache in sync while mounted, and pull in any
+  // generation that completed while the Studio was unmounted (the completion
+  // handler writes to the cache + dispatches 'studio:session-sync').
+  useEffect(() => {
+    studioSession.customMessages = customMessages
+    studioSession.tabStates = tabStates
+    studioSession.activeMainTab = activeMainTab
+    studioSession.feedbackState = feedbackState
+  }, [customMessages, tabStates, activeMainTab, feedbackState])
+  useEffect(() => {
+    const sync = () => {
+      if (studioSession.customMessages) setCustomMessages(studioSession.customMessages)
+      if (studioSession.tabStates) setTabStates(studioSession.tabStates)
+    }
+    window.addEventListener('studio:session-sync', sync)
+    return () => window.removeEventListener('studio:session-sync', sync)
+  }, [])
   const [savedMsgIds, setSavedMsgIds] = useState<Set<string>>(new Set())
   // One History entry per chat session: every creative generated before "New
   // chat" shares this id, so History groups them into a single conversation.
@@ -314,6 +370,39 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
     }
     const directive = stylePreset && STYLE_DIRECTIVES[stylePreset] ? `\n\n${STYLE_DIRECTIVES[stylePreset]}` : ""
 
+    // ── Follow-up EDIT anchoring ──────────────────────────────────────────────
+    // A tweak request on an existing creative ("change 90 to 80") used to go
+    // through the pipeline as a brand-new brief, so the whole concept changed.
+    // Fix: when the chat already has a generated creative, the user attached no
+    // reference of their own, and the message reads as an EDIT (not a fresh
+    // concept), anchor image-to-image on the LAST generated creative and wrap
+    // the prompt in a strict "change only this" directive. A reference image
+    // already forces the AI image-to-image lane server-side — zero backend change.
+    const lastCreativeUrl = (() => {
+      if (activeMainTab !== "custom") return null
+      for (let i = customMessages.length - 1; i >= 0; i--) {
+        const m: any = customMessages[i]
+        if (m.role !== "assistant" || !m.result) continue
+        const r: any = m.result
+        const v = Array.isArray(r.variants) ? r.variants.find((x: any) => x?.imageUrl) : null
+        const url = v?.imageUrl || r.imageUrl
+        if (typeof url === "string" && /^(https?:\/\/|data:image)/.test(url)) return url
+      }
+      return null
+    })()
+    // "new/another/different creative" always means a fresh concept — never anchor.
+    const wantsFresh = /\b(new|another|one more|different|fresh|next)\b.{0,20}\b(creative|image|design|concept|ad|one)\b/i.test(promptText)
+    const editIntent = /\b(change|replace|remove|swap|delete|edit|fix|correct|update|modify|adjust|tweak|recolor|recolour|instead of|make (it|the|that|this)|turn (it|the)|same (but|image|creative|design)|keep every|only change|add)\b/i.test(promptText)
+    const isFollowUpEdit = !!lastCreativeUrl && imageRefs.length === 0 && !!promptText && editIntent && !wantsFresh
+    const editPrompt = isFollowUpEdit
+      ? `EDIT THE ATTACHED REFERENCE CREATIVE (image-to-image). Reproduce the reference EXACTLY — identical composition, layout, colors, typography, elements, lighting and style — applying ONLY this modification: ${promptText}. Change nothing else: do not add, remove, move, restyle or rephrase any other element or text.`
+      : null
+    if (isFollowUpEdit) {
+      toast.info("Editing the previous creative — keeping its look, applying only your change.")
+    }
+    const effectiveImageRefs = isFollowUpEdit ? [lastCreativeUrl as string] : imageRefs
+    const effectiveImageRef = isFollowUpEdit ? (lastCreativeUrl as string) : imageRef
+
     if (activeMainTab === "custom") {
       // Snapshot attachments + selected Top Ads onto the turn so they render
       // inline in the chat bubble (ChatGPT/Gemini style) even after we clear the
@@ -348,10 +437,10 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
     }
 
     handleGenerate(
-      undefined,
-      directive ? `${currentTabState.prompt}${directive}` : undefined,
-      imageRef,
-      imageRefs,
+      isFollowUpEdit ? { editExact: true } : undefined,
+      editPrompt ?? (directive ? `${currentTabState.prompt}${directive}` : undefined),
+      effectiveImageRef,
+      effectiveImageRefs,
       docFiles,
     )
 
@@ -371,6 +460,15 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
     setActiveMainTab("custom")
     const msgs = messages || []
     setCustomMessages(msgs)
+    // Restore each creative's persisted like/dislike, keyed the same way the
+    // chat reads it, so the previous selection reappears per image on reopen.
+    const restoredFeedback: Record<string, 'like' | 'dislike' | null> = {}
+    msgs.forEach((m) => {
+      if (m.role === "assistant" && (m.feedback === "like" || m.feedback === "dislike")) {
+        restoredFeedback[feedbackKey(m)] = m.feedback
+      }
+    })
+    setFeedbackState((prev) => ({ ...prev, ...restoredFeedback }))
     // Continue the SAME conversation — new creatives append to this History entry
     // (legacy single-creative rows start a fresh one).
     setConversationId(convId || `conv-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`)
@@ -398,6 +496,9 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
     if (activeMainTab === "custom") {
       setCustomMessages([])
       setSavedMsgIds(new Set())
+      // Clear the cross-route cache too — otherwise the old chat resurrects
+      // after navigating away and back.
+      studioSession.customMessages = []
       // Start a brand-new conversation — subsequent creatives form a new History entry.
       setConversationId(`conv-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`)
     }
@@ -692,20 +793,53 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
     try {
       let body: any = {}
       if (targetTab === "custom") {
-        // When the user has added Top Ads as context, generate from those winning
-        // patterns + the chat prompt (reuses the existing pattern-based pipeline).
+        // Top Ads selected in the CUSTOM chat act as IMAGE REFERENCES — the ad's
+        // actual creative grounds an image-to-image generation (the user's intent:
+        // "use this winning creative as the style reference"). The old detour to
+        // the pattern-based lane never passed the image and double-rendered text
+        // (baked + overlay collision — live failure 2026-07-13). The Top Ads TAB
+        // keeps its pattern-based pipeline untouched below.
         if (selectedIds.length > 0) {
+          const topAdRefs = creatives
+            .filter((c) => selectedIds.includes(c.adId))
+            .map((c) => c.thumbnailUrl)
+            .filter((u): u is string => typeof u === "string" && /^(https?:\/\/|data:image)/.test(u))
           body = {
-            adIds: optionsOverride?.adIds || selectedIds,
-            selectedAspects,
-            type: "pattern-based",
             prompt: currentTabState.prompt,
-            reference: referenceOverride,
+            type: "custom",
+            reference: referenceOverride || topAdRefs[0],
+            references: (referencesOverride && referencesOverride.length > 0) ? referencesOverride : topAdRefs,
             useStoredAds,
-            ...(optionsOverride || {}),
+            directMode,
+            premium3d,
           }
         } else {
-          body = { prompt: currentTabState.prompt, type: "custom", reference: referenceOverride, references: referencesOverride, docFiles: docFilesOverride, useStoredAds, directMode }
+          // Generation-type wiring (additive — when only "Image" is selected this
+          // is byte-identical to the previous body, so existing image gen is intact):
+          //  · Story    → 9:16 ratio      · Carousel → 3 linked slides (variations)
+          //  · UGC      → casual style note appended  · Premium 3D → premium3d flag
+          const wantStory = genTypes.includes("Story")
+          const wantCarousel = genTypes.includes("Carousel")
+          const wantUGC = genTypes.includes("UGC")
+          const ugcNote = wantUGC
+            ? " Style: authentic user-generated content (UGC) — casual, real, phone-shot feel, native to social feeds (not a polished studio ad)."
+            : ""
+          body = {
+            prompt: (currentTabState.prompt || "") + ugcNote,
+            type: "custom",
+            reference: referenceOverride,
+            references: referencesOverride,
+            docFiles: docFilesOverride,
+            useStoredAds,
+            directMode,
+            premium3d,
+            // Surgical follow-up edit (chat): tells the route to pass the wrapped
+            // edit directive VERBATIM to image-to-image instead of the "transform
+            // into a new version" remix wrapper (which rewrites the copy).
+            ...(optionsOverride?.editExact ? { editExact: true } : {}),
+            ...(wantStory ? { ratio: "9:16" } : {}),
+            ...(wantCarousel ? { variations: 3 } : {}),
+          }
         }
       } else if (targetTab === "studio") {
         body = { prompt: currentTabState.prompt, reference: referenceOverride || base64File || previewUrl, type: studioSubTab }
@@ -779,17 +913,24 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
           const histCreativeId = `creative-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
           // Append the assistant turn to the Custom chat thread.
           if (targetTab === 'custom') {
-            setCustomMessages(prev => [
-              ...prev,
-              {
-                id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                role: 'assistant',
-                result: data.creative,
-                prompt: promptOverride || currentTabState.prompt,
-                creativeId: histCreativeId,
-              },
-            ])
+            const assistantMsg: ChatMessage = {
+              id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              role: 'assistant',
+              result: data.creative,
+              prompt: promptOverride || currentTabState.prompt,
+              creativeId: histCreativeId,
+            }
+            setCustomMessages(prev => [...prev, assistantMsg])
+            // Write-through to the cross-route cache: if the user navigated away
+            // (Studio unmounted), the setState above is a no-op — the cache is
+            // what greets them when they come back.
+            studioSession.customMessages = [...(studioSession.customMessages || []), assistantMsg]
           }
+          studioSession.tabStates = {
+            ...(studioSession.tabStates || {}),
+            [targetTab]: { ...((studioSession.tabStates || {})[targetTab] || {}), result: data.creative, mode: 'complete', isGenerating: false, progress: 100 },
+          }
+          window.dispatchEvent(new CustomEvent('studio:session-sync'))
           // Auto-save to history database (same id as the chat turn). Pass the
           // uploaded reference image(s) so they persist with the turn.
           autoSaveToHistory(targetTab, data.creative, histCreativeId, promptOverride || currentTabState.prompt, referencesOverride)
@@ -808,11 +949,16 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
       // Surface the failure inline in the Custom chat so it's never a silent
       // "nothing happened" — the user sees exactly why and can retry.
       if (targetTab === 'custom') {
-        setCustomMessages(prev => [
-          ...prev,
-          { id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, role: 'assistant', error: message },
-        ])
+        const errMsg: ChatMessage = { id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, role: 'assistant', error: message }
+        setCustomMessages(prev => [...prev, errMsg])
+        // Cross-route cache write-through (see completion handler).
+        studioSession.customMessages = [...(studioSession.customMessages || []), errMsg]
       }
+      studioSession.tabStates = {
+        ...(studioSession.tabStates || {}),
+        [targetTab]: { ...((studioSession.tabStates || {})[targetTab] || {}), isGenerating: false, mode: targetTab === 'top-ads' ? 'ad-details' : 'standby' },
+      }
+      window.dispatchEvent(new CustomEvent('studio:session-sync'))
     }
   }
 
@@ -827,22 +973,47 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
     }
   }
 
-  const handleFeedback = async (variantId: string, feedback: 'like' | 'dislike') => {
-    const r = currentTabState.result
-    if (!r) return
+  // Like/dislike is per generated creative. The state key is the creative's
+  // stable id (feedbackKey) so each image keeps its OWN state, and we read the
+  // variant meta from THIS message's result (not the latest tab result).
+  const handleFeedback = async (message: ChatMessage, feedback: 'like' | 'dislike') => {
+    const key = feedbackKey(message)
+    const r = message.result || {}
 
-    const variant = (r.variants || []).find((v: any) => v.id === variantId)
-    const prev = feedbackState[variantId]
-    // Toggle off if same feedback clicked again
-    if (prev === feedback) {
-      setFeedbackState(s => ({ ...s, [variantId]: null }))
-      return
+    // Toggle off if the same feedback is clicked again.
+    const prev = feedbackState[key]
+    const next: 'like' | 'dislike' | null = prev === feedback ? null : feedback
+
+    setFeedbackState(s => ({ ...s, [key]: next }))
+    // Keep the in-memory chat message in sync so the state also survives a
+    // re-render from the same session without a round-trip.
+    setCustomMessages(msgs => msgs.map(m => (m.id === message.id ? { ...m, feedback: next } : m)))
+
+    if (next) {
+      setIsLearning(true)
+      setTimeout(() => setIsLearning(false), 3000)
     }
 
-    setFeedbackState(s => ({ ...s, [variantId]: feedback }))
-    setIsLearning(true)
-    setTimeout(() => setIsLearning(false), 3000)
+    // Persist the like/dislike onto the History record so it restores when the
+    // chat is reopened later (keyed by creativeId).
+    if (message.creativeId) {
+      fetch("/api/studio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: 'save-feedback', creativeId: message.creativeId, feedback: next }),
+      }).catch(() => { /* non-blocking */ })
+    }
 
+    // Toggling off doesn't feed the preference learner — nothing more to do.
+    if (!next) return
+
+    // Match the exact variant when the key IS a variant id (legacy variant grid);
+    // for a chat creative the key is the creativeId, so fall back to the primary.
+    const variant =
+      (r.variants || []).find((v: any) => v.id === key) ||
+      (r.variants || []).find((v: any) => v.imageUrl) ||
+      (r.variants || [])[0] ||
+      {}
     try {
       await fetch("/api/studio", {
         method: "POST",
@@ -850,10 +1021,10 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
         body: JSON.stringify({
           type: 'feedback',
           generationId: r.generationId || '',
-          variantId,
-          feedback,
+          variantId: variant.id || key,
+          feedback: next,
           variantMeta: {
-            label: variant?.label || variantId,
+            label: variant?.label || variant.id || key,
             psychologyFramework: variant?.id || '',
             colorPalette: r.visualDesign?.colorPalette || undefined,
             layoutType: r.visualDesign?.layout || undefined,
@@ -863,7 +1034,7 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
           }
         })
       })
-      toast.success(feedback === 'like' ? 'Preference saved — will generate more like this' : 'Noted — will avoid this style')
+      toast.success(next === 'like' ? 'Preference saved — will generate more like this' : 'Noted — will avoid this style')
     } catch {
       toast.error("Failed to save feedback")
     }
@@ -884,7 +1055,9 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
         const studioTabs: { id: string; label: string; icon?: typeof Database }[] = [
           { id: "custom", label: "Custom" },
           { id: "top-ads", label: "Top ads" },
-          { id: "ad-library", label: "Ad library", icon: Database },
+          // Ad library tab hidden per 2026-07-13 request — uncomment to restore
+          // (its panel code stays intact below, just unreachable):
+          // { id: "ad-library", label: "Ad library", icon: Database },
         ]
         return (
           <header className="z-20 shrink-0 border-b border-border bg-background/80 backdrop-blur-xl">
@@ -1577,6 +1750,7 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
               onSave={handleSaveMessage}
               onExport={exportImage}
               onExpand={(url, title) => setPreviewImagePopup({ url, title })}
+              onExpandCreative={openCreativePopup}
               feedbackState={feedbackState}
               onFeedback={handleFeedback}
             />
@@ -2491,7 +2665,7 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
                          {v.imageUrl && (
                            <div className="flex items-center gap-0.5 ml-0.5">
                              <button
-                               onClick={(e) => { e.stopPropagation(); handleFeedback(v.id, 'like') }}
+                               onClick={(e) => { e.stopPropagation(); handleFeedback({ id: v.id, role: 'assistant', result: currentTabState.result } as ChatMessage, 'like') }}
                                className={cn(
                                  "w-6 h-6 rounded-md flex items-center justify-center transition-all active:scale-90",
                                  feedbackState[v.id] === 'like'
@@ -2503,7 +2677,7 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
                                <ThumbsUp className="w-3 h-3" />
                              </button>
                              <button
-                               onClick={(e) => { e.stopPropagation(); handleFeedback(v.id, 'dislike') }}
+                               onClick={(e) => { e.stopPropagation(); handleFeedback({ id: v.id, role: 'assistant', result: currentTabState.result } as ChatMessage, 'dislike') }}
                                className={cn(
                                  "w-6 h-6 rounded-md flex items-center justify-center transition-all active:scale-90",
                                  feedbackState[v.id] === 'dislike'
@@ -2802,12 +2976,23 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
 
         </section>
 
-        {/* Global Image Popup Modal */}
+        {/* Global Image Popup Modal — shared across Top Ads, references, library. */}
         {previewImagePopup && (
           <EnlargedImageModal
             url={previewImagePopup.url}
             title={previewImagePopup.title || "Ad Preview"}
             onClose={() => setPreviewImagePopup(null)}
+          />
+        )}
+
+        {/* Studio popup — generated-creative enlarge: no zoom, Prev/Next across
+            every creative in the chat. Kept separate from the global popup. */}
+        {studioImagePopup && (
+          <StudioImageModal
+            items={studioImagePopup.items}
+            index={studioImagePopup.index}
+            onIndexChange={(i) => setStudioImagePopup((p) => (p ? { ...p, index: i } : p))}
+            onClose={() => setStudioImagePopup(null)}
           />
         )}
 
@@ -2832,6 +3017,8 @@ export default function CreativeStudioView({ onClose, onHistoryChange, initialPr
             onStyleChange={setStylePreset}
             directMode={directMode}
             onDirectModeChange={setDirectMode}
+            premium3d={premium3d}
+            onPremium3dChange={setPremium3d}
             onGenerate={handleComposerGenerate}
             isGenerating={currentTabState.isGenerating}
             generateLabel="Generate"

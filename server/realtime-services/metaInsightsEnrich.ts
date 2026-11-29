@@ -101,6 +101,25 @@ export interface EnrichedMetrics {
   enrichSource: "meta_insights_api_v24";
 }
 
+/**
+ * Headline metrics for the requested window (lifetime or a calendar range).
+ * These are the numbers the Performance tab + the analyzer read. When a
+ * time_range is used they reflect ONLY that window, so we persist them under a
+ * `liveWindow` sub-object rather than clobbering the doc's canonical lifetime
+ * figures.
+ */
+export interface ToplineMetrics {
+  spend: number | null;
+  impressions: number | null;
+  clicks: number | null;
+  ctr: number | null;
+  cpc: number | null;
+  cpm: number | null;
+  reach: number | null;
+  frequency: number | null;
+  roas: number | null; // purchase_value / spend
+}
+
 // ─── Helpers ───
 function findActionValue(arr: any, type: string): number | null {
   if (!Array.isArray(arr)) return null;
@@ -127,15 +146,23 @@ function safeDiv(num: number | null, den: number | null): number | null {
  */
 export async function fetchMetaInsightsForAd(
   adId: string,
-  options: { datePreset?: string } = {}
-): Promise<{ raw: any; enriched: EnrichedMetrics } | null> {
+  options: { datePreset?: string; timeRange?: { since: string; until: string } } = {}
+): Promise<{ raw: any; enriched: EnrichedMetrics; topline: ToplineMetrics } | null> {
   const TOKEN = process.env.META_ACCESS_TOKEN;
   if (!TOKEN) throw new Error("META_ACCESS_TOKEN not set in .env");
 
-  const datePreset = options.datePreset || "maximum";
   const url = new URL(`https://graph.facebook.com/${META_API_VERSION}/${adId}/insights`);
   url.searchParams.set("fields", INSIGHTS_FIELDS);
-  url.searchParams.set("date_preset", datePreset);
+  // A calendar-driven {since, until} window takes precedence over the lifetime
+  // preset. Meta expects time_range as a JSON object of YYYY-MM-DD strings.
+  if (options.timeRange?.since && options.timeRange?.until) {
+    url.searchParams.set(
+      "time_range",
+      JSON.stringify({ since: options.timeRange.since, until: options.timeRange.until })
+    );
+  } else {
+    url.searchParams.set("date_preset", options.datePreset || "maximum");
+  }
   url.searchParams.set("access_token", TOKEN);
 
   let res: Response;
@@ -223,31 +250,60 @@ export async function fetchMetaInsightsForAd(
     enrichSource: "meta_insights_api_v24",
   };
 
-  return { raw: row, enriched };
+  const spend = safeNum(row.spend);
+  const purchase_value = findActionValue(values, "purchase");
+  const topline: ToplineMetrics = {
+    spend,
+    impressions,
+    clicks: safeNum(row.clicks),
+    ctr: safeNum(row.ctr),
+    cpc: safeNum(row.cpc),
+    cpm: safeNum(row.cpm),
+    reach: safeNum(row.reach),
+    frequency: safeNum(row.frequency),
+    roas: safeDiv(purchase_value, spend),
+  };
+
+  return { raw: row, enriched, topline };
 }
 
 /**
  * Fetch enriched metrics from Meta + persist to creative_data.
  * Uses updateMany so duplicate docs (same adId) all get the new data.
  */
-export async function enrichAndSaveForAd(adId: string): Promise<EnrichedMetrics | null> {
+export async function enrichAndSaveForAd(
+  adId: string,
+  options: { timeRange?: { since: string; until: string } } = {}
+): Promise<(EnrichedMetrics & { topline: ToplineMetrics; liveWindow?: any }) | null> {
   if (!adId) throw new Error("enrichAndSaveForAd: adId is required");
 
-  const result = await fetchMetaInsightsForAd(adId);
+  const result = await fetchMetaInsightsForAd(adId, options);
   if (!result) return null;
 
   const client = await clientPromise;
   const db = client.db(process.env.MONGODB_DB || "reddit_data");
   const coll = db.collection("creative_data");
 
-  const updateResult = await coll.updateMany(
-    { adId: String(adId) },
-    { $set: { ...result.enriched, lastEnrichedAt: result.enriched.enrichedAt } }
-  );
+  const set: any = { ...result.enriched, lastEnrichedAt: result.enriched.enrichedAt };
+
+  // A calendar-windowed pull is stored separately so it never overwrites the
+  // canonical lifetime spend/impressions the grid + other views rely on.
+  let liveWindow: any = undefined;
+  if (options.timeRange?.since && options.timeRange?.until) {
+    liveWindow = {
+      since: options.timeRange.since,
+      until: options.timeRange.until,
+      ...result.topline,
+      fetchedAt: result.enriched.enrichedAt,
+    };
+    set.liveWindow = liveWindow;
+  }
+
+  const updateResult = await coll.updateMany({ adId: String(adId) }, { $set: set });
 
   console.log(
-    `[metaInsightsEnrich] ✓ Enriched ${updateResult.modifiedCount}/${updateResult.matchedCount} creative_data doc(s) for adId=${adId}`
+    `[metaInsightsEnrich] ✓ Enriched ${updateResult.modifiedCount}/${updateResult.matchedCount} creative_data doc(s) for adId=${adId}${liveWindow ? ` (window ${liveWindow.since}→${liveWindow.until})` : ""}`
   );
 
-  return result.enriched;
+  return { ...result.enriched, topline: result.topline, liveWindow };
 }

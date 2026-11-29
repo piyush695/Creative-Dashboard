@@ -12,14 +12,16 @@
  * The result: variety + text that lands in real empty space, not a hardcoded band.
  */
 
+import './font-setup'; // MUST precede sharp so fontconfig finds the bundled display fonts
 import sharp from 'sharp';
 import fs from 'fs';
 import path from 'path';
+import { StyleKit, pickStyleKit, getStyleKit } from './style-kits';
 
 // ─── Types ───
 
 export type LayoutArchetype =
-  | 'left-column' | 'dominant-number' | 'top-editorial' | 'side-rail' | 'minimal-corner';
+  | 'z-pattern' | 'left-column' | 'dominant-number' | 'top-editorial' | 'side-rail' | 'minimal-corner';
 
 export interface TextOverlayConfig {
   headline?: string;
@@ -46,6 +48,10 @@ export interface TextOverlayConfig {
   /** Render the fixed brand trust frame: Trustpilot badge bottom-left +
    *  "Independently Reviewed By Deloitte." bottom-right (team methodology). */
   brandFrame?: boolean;
+  /** Style-kit id (fonts + colours + decoration personality). Omit → auto-rotated. */
+  styleKit?: string;
+  /** Deterministic seed for kit rotation (e.g. a per-request number). */
+  styleSeed?: number;
 }
 
 // ─── Helpers ───
@@ -135,7 +141,7 @@ async function analyzePlate(buf: Buffer): Promise<PlateRegions> {
 
 // ─── Archetype selection (content-aware + anti-repeat rotation) ───
 
-const ALL_ARCHETYPES: LayoutArchetype[] = ['left-column', 'dominant-number', 'top-editorial', 'side-rail', 'minimal-corner'];
+const ALL_ARCHETYPES: LayoutArchetype[] = ['z-pattern', 'left-column', 'dominant-number', 'top-editorial', 'side-rail', 'minimal-corner'];
 const _recentLayouts: LayoutArchetype[] = [];
 const RECENT_CAP = 2;
 
@@ -154,6 +160,10 @@ function resolveLayout(layout: TextOverlayConfig['layout']): LayoutArchetype | '
 function fitScore(a: LayoutArchetype, r: PlateRegions): number {
   const dark = (v: number) => 255 - v; // more darkness = calmer
   switch (a) {
+    // Z-pattern is the PREFERRED default (strong baseline) — it wants a calm
+    // top-left (headline) + calm bottom band (bullets/CTA) with the lit hero
+    // free to breathe on the right/centre diagonal.
+    case 'z-pattern': return 120 + dark(r.top) + dark(r.bottom) + dark(r.left) * 0.5 + (r.right < 90 ? 0 : 30);
     case 'left-column': return dark(Math.min(r.left, r.right)) + Math.abs(r.left - r.right) * 0.6;
     case 'side-rail': return dark(Math.min(r.left, r.right)) + Math.abs(r.left - r.right) * 0.4;
     case 'top-editorial': return dark(r.top) + dark(r.bottom) + (r.subjectInMiddle ? 40 : 0);
@@ -162,8 +172,21 @@ function fitScore(a: LayoutArchetype, r: PlateRegions): number {
   }
 }
 
-function pickArchetype(r: PlateRegions): LayoutArchetype {
-  const ranked = [...ALL_ARCHETYPES].sort((a, b) => fitScore(b, r) - fitScore(a, r));
+function pickArchetype(r: PlateRegions, cfg?: TextOverlayConfig): LayoutArchetype {
+  // Content-aware: minimal-corner and side-rail are SPARSE layouts (headline +
+  // one accent). A full offer kit (price + code/urgency/bullets) crams them, so
+  // rich creatives only pick the full-stack archetypes (live 1:1 catch).
+  const rich = !!cfg?.price && (!!cfg.promoCode || !!cfg.urgencyText || (cfg.bullets || []).length >= 2);
+  const candidates = rich ? ALL_ARCHETYPES.filter((a) => a !== 'minimal-corner' && a !== 'side-rail') : [...ALL_ARCHETYPES];
+  // Z-PATTERN IS THE HOUSE DEFAULT (user directive: lay copy + elements along the
+  // reading Z so the eye follows one clear path). Use it most of the time; step
+  // away only ~1-in-4 for layout variety, and never twice-in-a-row-then-forced.
+  if (candidates.includes('z-pattern') && !(_recentLayouts.slice(-1)[0] === 'z-pattern' && Math.random() < 0.5) && Math.random() < 0.78) {
+    _recentLayouts.push('z-pattern');
+    while (_recentLayouts.length > RECENT_CAP) _recentLayouts.shift();
+    return 'z-pattern';
+  }
+  const ranked = candidates.sort((a, b) => fitScore(b, r) - fitScore(a, r));
   const fresh = ranked.filter((a) => !_recentLayouts.includes(a));
   // Prefer a well-fitting archetype we haven't used recently; else best fit.
   const pool = fresh.length ? fresh.slice(0, Math.max(1, Math.ceil(fresh.length / 2))) : ranked;
@@ -175,17 +198,97 @@ function pickArchetype(r: PlateRegions): LayoutArchetype {
 
 // ─── SVG text helper factory (bound to nothing; pure) ───
 
-function makeTxt() {
+function makeTxt(defaultFont = 'Arial,Helvetica,sans-serif', defaultFill = '#FFFFFF', strokeColor = 'black') {
   return (x: number | string, y: number, text: string, size: number, opts: {
-    weight?: string; fill?: string; anchor?: string; spacing?: number; opacity?: number; stroke?: boolean;
+    weight?: string; fill?: string; anchor?: string; spacing?: number; opacity?: number; stroke?: boolean; font?: string;
   } = {}): string => {
-    const { weight = '700', fill = '#FFFFFF', anchor = 'middle', spacing = 0, opacity = 1, stroke = true } = opts;
-    const common = `x="${x}" y="${y}" font-family="Arial,Helvetica,sans-serif" font-size="${size}" font-weight="${weight}" text-anchor="${anchor}" letter-spacing="${spacing}" opacity="${opacity}"`;
+    const { weight = '700', fill = defaultFill, anchor = 'middle', spacing = 0, opacity = 1, stroke = true, font } = opts;
+    // Quote the family so multi-word names ("Bebas Neue", "Rubik Distressed") resolve.
+    const fam = font ? `'${font}', ${defaultFont}` : defaultFont;
+    const common = `x="${x}" y="${y}" font-family="${fam}" font-size="${size}" font-weight="${weight}" text-anchor="${anchor}" letter-spacing="${spacing}" opacity="${opacity}"`;
     let out = '';
-    if (stroke) out += `<text ${common} fill="none" stroke="black" stroke-width="${Math.max(3, Math.round(size * 0.08))}" stroke-linejoin="round">${escapeXml(text)}</text>\n`;
+    if (stroke) out += `<text ${common} fill="none" stroke="${strokeColor}" stroke-width="${Math.max(3, Math.round(size * 0.08))}" stroke-linejoin="round">${escapeXml(text)}</text>\n`;
     out += `<text ${common} fill="${fill}">${escapeXml(text)}</text>`;
     return out;
   };
+}
+
+/** Glossy diagonal gradient for the big hero number/offer (accent → white),
+ *  the premium "fade" look top prop-firm creatives use on the giant % / OFF
+ *  figure (e.g. DeltaFX "90%", "10% OFF"). Reference it as fill="url(#id)". */
+function heroGradientDef(id: string, accent: string): string {
+  return `<linearGradient id="${id}" x1="0" y1="1" x2="1" y2="0" gradientUnits="objectBoundingBox">`
+    + `<stop offset="0" stop-color="${accent}"/><stop offset="0.55" stop-color="${accent}"/>`
+    + `<stop offset="1" stop-color="#FFFFFF"/></linearGradient>`;
+}
+
+// ─── Decoration + badge renderers (style-kit personality) ────────────────────
+
+/** A jagged comic starburst polygon (behind a hook label). */
+function starburstPath(cx: number, cy: number, rOuter: number, rInner: number, spikes = 12): string {
+  const pts: string[] = [];
+  for (let i = 0; i < spikes * 2; i++) {
+    const r = i % 2 === 0 ? rOuter : rInner;
+    const a = (Math.PI * i) / spikes - Math.PI / 2;
+    pts.push(`${Math.round(cx + r * Math.cos(a))},${Math.round(cy + r * Math.sin(a))}`);
+  }
+  return `<polygon points="${pts.join(' ')}" />`;
+}
+
+/** A 5-point star polygon. */
+function starPolygon(cx: number, cy: number, r: number, rot = 0): string {
+  const pts: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const rr = i % 2 === 0 ? r : r * 0.42;
+    const a = (Math.PI * i) / 5 - Math.PI / 2 + rot;
+    pts.push(`${Math.round(cx + rr * Math.cos(a))},${Math.round(cy + rr * Math.sin(a))}`);
+  }
+  return `<polygon points="${pts.join(' ')}" />`;
+}
+
+/** Scatter decoration accents in the calm margins (confetti/stars/orbs/rays). */
+function decorLayer(W: number, H: number, kit: StyleKit): string[] {
+  const out: string[] = [];
+  // Deterministic pseudo-scatter (no Math.random — keeps renders reproducible).
+  const prng = (n: number) => { const s = Math.sin(n * 12.9898) * 43758.5453; return s - Math.floor(s); };
+  const acc = kit.colors.accent;
+  // Decoration only lives in the MARGINS — the outer edges and the top/bottom
+  // bands — never the central text column (confetti was landing on copy).
+  const inMargin = (x: number, y: number) => (x < W * 0.15 || x > W * 0.85 || y < H * 0.2) && y > H * 0.06 && y < H * 0.86;
+  if (kit.decor === 'confetti') {
+    const cols = [acc, '#FF7A45', '#3DDC97', '#22D3EE', '#FFD166'];
+    for (let i = 0; i < 14; i++) {
+      const x = Math.round(prng(i + 1) * W), y = Math.round(prng(i + 7) * H * 0.9 + H * 0.05);
+      const s = Math.round(H * 0.011 + prng(i + 3) * H * 0.009);
+      const rot = Math.round(prng(i + 5) * 60 - 30);
+      if (!inMargin(x, y)) continue;
+      out.push(`<polygon points="${x},${y - s} ${x + s},${y + s} ${x - s},${y + s}" fill="${cols[i % cols.length]}" opacity="0.85" transform="rotate(${rot} ${x} ${y})"/>`);
+    }
+  } else if (kit.decor === 'stars') {
+    for (let i = 0; i < 12; i++) {
+      const x = Math.round(prng(i + 2) * W), y = Math.round(prng(i + 8) * H * 0.9 + H * 0.05);
+      const r = Math.round(H * 0.01 + prng(i + 4) * H * 0.012);
+      if (!inMargin(x, y)) continue;
+      out.push(`<g fill="${kit.colors.onLight ? '#141414' : acc}" opacity="0.9">${starPolygon(x, y, r, prng(i) * 3)}</g>`);
+    }
+  } else if (kit.decor === 'orbs') {
+    const orbCols = [acc, '#7C3AED', '#2563EB'];
+    for (let i = 0; i < 3; i++) {
+      const x = Math.round((i === 0 ? 0.12 : i === 1 ? 0.88 : 0.7) * W);
+      const y = Math.round((i === 0 ? 0.2 : i === 1 ? 0.72 : 0.32) * H);
+      const r = Math.round(H * (0.09 + i * 0.02));
+      out.push(`<defs><radialGradient id="orb${i}"><stop offset="0%" stop-color="${orbCols[i]}" stop-opacity="0.55"/><stop offset="100%" stop-color="${orbCols[i]}" stop-opacity="0"/></radialGradient></defs><circle cx="${x}" cy="${y}" r="${r}" fill="url(#orb${i})"/>`);
+    }
+  } else if (kit.decor === 'rays') {
+    out.push(`<defs><radialGradient id="rayc"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.10"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient></defs>`);
+    const cxp = W / 2, cyp = H * 0.42;
+    for (let i = 0; i < 24; i++) {
+      const a = (Math.PI * 2 * i) / 24;
+      const x2 = Math.round(cxp + Math.cos(a) * W), y2 = Math.round(cyp + Math.sin(a) * W);
+      if (i % 2 === 0) out.push(`<line x1="${cxp}" y1="${cyp}" x2="${x2}" y2="${y2}" stroke="${kit.colors.onLight ? '#141414' : '#FFFFFF'}" stroke-width="${Math.round(W * 0.02)}" opacity="0.06"/>`);
+    }
+  }
+  return out;
 }
 
 function linearScrim(id: string, x1: number, y1: number, x2: number, y2: number, stops: Array<[number, number]>): string {
@@ -200,6 +303,37 @@ interface Ctx {
   cfg: TextOverlayConfig; R: PlateRegions;
   txt: ReturnType<typeof makeTxt>;
   S: { headline: number; price: number; sub: number; bullet: number; cta: number };
+  kit: StyleKit;
+}
+
+/** Render the micro-hook eyebrow with the kit's font/colour + hook-badge treatment. */
+function eyebrow(ctx: Ctx, x: number, y: number, anchor: 'start' | 'middle' | 'end', text: string): string[] {
+  const { kit, txt, H } = ctx;
+  const size = Math.round(ctx.S.sub * 1.05);
+  const label = kit.hookBadge === 'stamp' || kit.uppercaseHeadline ? text.toUpperCase() : text;
+  // A brief-specified colour (cfg.accentColor) OVERRIDES the rotated kit's accent
+  // so the eyebrow matches the CTA/hero (prompt is the source of truth — a "purple"
+  // brief must not render a green/gold eyebrow just because the kit rotated there).
+  const acc = ctx.cfg.accentColor || kit.colors.accent;
+  const parts: string[] = [];
+  const w = label.length * size * CHARW;
+  const midX = anchor === 'start' ? x + w / 2 : anchor === 'end' ? x - w / 2 : x;
+  if (kit.hookBadge === 'starburst') {
+    // Compact WIDE burst hugging the one-line label (a width-driven circle
+    // spilled into the headline). Unit star at r=100 then scaled to the label
+    // box so it never grows vertically with the text length.
+    const bw = Math.round(w * 0.62 + size * 1.2), bh = Math.round(size * 1.35);
+    parts.push(`<g transform="translate(${midX}, ${y - size * 0.32}) scale(${(bw / 100).toFixed(3)}, ${(bh / 100).toFixed(3)})" fill="${acc}" opacity="0.96">${starburstPath(0, 0, 100, 62, 14)}</g>`);
+    parts.push(txt(midX, y, label, size, { weight: '800', anchor: 'middle', fill: '#0B1220', stroke: false, spacing: 1, font: kit.fonts.accent }));
+  } else if (kit.hookBadge === 'underline') {
+    parts.push(txt(x, y, label, size, { weight: '700', anchor, fill: acc, spacing: 3, font: kit.fonts.accent }));
+    const ux = anchor === 'end' ? x - w : anchor === 'middle' ? x - w / 2 : x;
+    parts.push(`<rect x="${ux}" y="${y + size * 0.35}" width="${Math.round(w)}" height="3" fill="${acc}"/>`);
+  } else { // clean / chrome / stamp eyebrow → plain accent text (chrome reserved for headline)
+    parts.push(txt(x, y, label, size, { weight: kit.hookBadge === 'stamp' ? '700' : '600', anchor, fill: acc, spacing: 2, font: kit.fonts.accent }));
+  }
+  void H;
+  return parts;
 }
 
 function bulletsOf(cfg: TextOverlayConfig, max: number): string[] {
@@ -214,11 +348,15 @@ function isLightHexColor(hex: string): boolean {
   return 0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255) > 150;
 }
 
-function ctaPill(ctx: Ctx, x: number, y: number, anchor: 'start' | 'middle' | 'end', size: number): string[] {
-  const { cfg, txt } = ctx;
+function ctaPill(ctx: Ctx, x: number, y: number, anchor: 'start' | 'middle' | 'end', size: number, maxBottom?: number): string[] {
+  const { cfg, txt, kit } = ctx;
   if (!cfg.cta) return [];
-  // Brief-named brand accent (e.g. "gold") drives the CTA pill; default stays blue.
-  const pillFill = cfg.accentColor || '#2563EB';
+  // Clamp the whole cluster (pill + code chip + urgency below) above the trust
+  // band so it never collides with the bottom frame (live: minimal-corner on 1:1).
+  const belowExtent = Math.round(size * 2.4) + (cfg.promoCode ? Math.round(size * 2.9) : 0) + (cfg.urgencyText ? Math.round(size * 1.8) : 0) + Math.round(size * 0.6);
+  if (maxBottom && y + belowExtent > maxBottom) y = Math.max(Math.round(ctx.H * 0.3), maxBottom - belowExtent);
+  // Brief-named accent wins; else the style-kit's CTA colour.
+  const pillFill = cfg.accentColor || kit.colors.cta;
   const labelFill = isLightHexColor(pillFill) ? '#0b1220' : '#FFFFFF';
   const h = Math.round(size * 2.4);
   const w = Math.min(Math.round(ctx.W * 0.62), Math.round(cfg.cta.length * size * 0.62 + 70));
@@ -227,7 +365,7 @@ function ctaPill(ctx: Ctx, x: number, y: number, anchor: 'start' | 'middle' | 'e
   left = Math.max(ctx.pad, Math.min(left, ctx.W - ctx.pad - w));
   const parts = [
     `<rect x="${left}" y="${y}" width="${w}" height="${h}" rx="${h / 2}" fill="${pillFill}"/>`,
-    txt(left + w / 2, y + h / 2 + size * 0.35, cfg.cta, size, { weight: '700', stroke: false, fill: labelFill }),
+    txt(left + w / 2, y + h / 2 + size * 0.35, cfg.cta, size, { weight: '700', stroke: false, fill: labelFill, font: kit.fonts.body }),
   ];
   // GUARANTEED WAS-PRICE: a price-drop ad must evidence the discount (live QA
   // failure: "$450" from the brief never rendered). Small, red, struck-through,
@@ -240,9 +378,14 @@ function ctaPill(ctx: Ctx, x: number, y: number, anchor: 'start' | 'middle' | 'e
     const wAnchor = anchor === 'middle' ? 'middle' : anchor === 'end' ? 'end' : 'start';
     const wy = y - Math.round(wSize * 0.8);
     const lineX1 = wAnchor === 'start' ? wx - 4 : wAnchor === 'end' ? wx - ww - 4 : wx - ww / 2 - 4;
+    // Diagonal hand-drawn slash (references) vs a flat strike, per kit.
+    const sw = Math.max(3, Math.round(wSize * 0.09));
+    const strikeLine = kit.strike === 'diagonal'
+      ? `<line x1="${lineX1 - 2}" y1="${wy + wSize * 0.18}" x2="${lineX1 + ww + 10}" y2="${wy - wSize * 0.62}" stroke="#E0453B" stroke-width="${sw}" stroke-linecap="round"/>`
+      : `<line x1="${lineX1}" y1="${wy - wSize * 0.32}" x2="${lineX1 + ww + 8}" y2="${wy - wSize * 0.32}" stroke="#E0453B" stroke-width="${sw}"/>`;
     parts.push(
-      txt(wx, wy, wp, wSize, { weight: '700', anchor: wAnchor, fill: '#E0453B' }),
-      `<line x1="${lineX1}" y1="${wy - wSize * 0.32}" x2="${lineX1 + ww + 8}" y2="${wy - wSize * 0.32}" stroke="#E0453B" stroke-width="3"/>`,
+      txt(wx, wy, wp, wSize, { weight: '700', anchor: wAnchor, fill: '#E0453B', font: kit.fonts.hero }),
+      strikeLine,
     );
   }
   // GUARANTEED PROMO CODE: an offer creative must always show its code (live
@@ -260,9 +403,11 @@ function ctaPill(ctx: Ctx, x: number, y: number, anchor: 'start' | 'middle' | 'e
     let cLeft = anchor === 'start' ? left : anchor === 'end' ? left + w - cw : Math.round(left + w / 2 - cw / 2);
     cLeft = Math.max(ctx.pad, Math.min(cLeft, ctx.W - ctx.pad - cw));
     const cy = y + h + Math.round(ch * 0.35);
+    const chipC = cfg.accentColor || kit.colors.accent;
+    const chipBg = kit.colors.onLight ? 'rgba(255,255,255,0.35)' : 'rgba(10,10,18,0.55)';
     parts.push(
-      `<rect x="${cLeft}" y="${cy}" width="${cw}" height="${ch}" rx="${ch / 2}" fill="rgba(10,10,18,0.55)" stroke="${cfg.accentColor || '#FFFFFF'}" stroke-width="1.5"/>`,
-      txt(cLeft + cw / 2, cy + ch / 2 + cSize * 0.35, label, cSize, { weight: '700', stroke: false, fill: cfg.accentColor || '#FFFFFF' }),
+      `<rect x="${cLeft}" y="${cy}" width="${cw}" height="${ch}" rx="${ch / 2}" fill="${chipBg}" stroke="${chipC}" stroke-width="1.5"/>`,
+      txt(cLeft + cw / 2, cy + ch / 2 + cSize * 0.35, label, cSize, { weight: '700', stroke: false, fill: chipC, font: kit.fonts.body }),
     );
     belowY = cy + ch + Math.round(cSize * 0.6);
   }
@@ -275,11 +420,12 @@ function ctaPill(ctx: Ctx, x: number, y: number, anchor: 'start' | 'middle' | 'e
     // Never enter the disclaimer band (live collision: "New users only" sat on
     // the legal line) — nor the trust-badge row when the brand frame is on.
     // No room below → render ABOVE the CTA block instead.
+    const uFill = kit.colors.onLight ? '#141414' : '#E8ECF2';
     if (belowY + uSize * 1.6 < ctx.H * (ctx.cfg.brandFrame ? 0.9 : 0.93)) {
-      parts.push(txt(ux, belowY + uSize, cfg.urgencyText, uSize, { weight: '600', anchor: uAnchor, fill: '#E8ECF2', opacity: 0.9 }));
+      parts.push(txt(ux, belowY + uSize, cfg.urgencyText, uSize, { weight: '600', anchor: uAnchor, fill: uFill, opacity: 0.9, font: kit.fonts.body }));
     } else {
       const aboveY = y - Math.round(uSize * 1.1) - (cfg.wasPrice ? Math.round(size * 1.9) : 0);
-      parts.push(txt(ux, aboveY, cfg.urgencyText, uSize, { weight: '600', anchor: uAnchor, fill: '#E8ECF2', opacity: 0.9 }));
+      parts.push(txt(ux, aboveY, cfg.urgencyText, uSize, { weight: '600', anchor: uAnchor, fill: uFill, opacity: 0.9, font: kit.fonts.body }));
     }
   }
   return parts;
@@ -303,7 +449,10 @@ function archLeftColumn(ctx: Ctx): string[] {
   // ACCURATE block measure — the old one skipped the eyebrow + wrapped
   // subheadline lines, so a full stack overflowed into the trust badges
   // (local QA catch). Includes the CTA pill + code chip + urgency below.
-  const eyebrowH = cfg.attentionGrabber ? Math.round(S.sub * 1.1 + hl.size * 0.78) : 0;
+  // Eyebrow reserve MUST include the headline height, else a tall portrait
+  // headline collides with the eyebrow above it (live QA: "BUILD YOUR TRADING
+  // LEGACY" overlapped "JOIN A"). hl.size + one sub line = clean gap everywhere.
+  const eyebrowH = cfg.attentionGrabber ? Math.round(hl.size + S.sub * 1.05) : 0;
   const belowStack = Math.round(S.cta * 2.4) + (cfg.promoCode ? Math.round(S.cta * 2.7) : 0) + (cfg.urgencyText ? Math.round(S.cta * 1.7) : 0);
   const measure = (k: number) =>
     eyebrowH + hl.lines.length * Math.round(hl.size * 1.15)
@@ -320,17 +469,17 @@ function archLeftColumn(ctx: Ctx): string[] {
   }
   let y = top;
 
-  if (cfg.attentionGrabber) { parts.push(txt(x, y, cfg.attentionGrabber.toUpperCase(), Math.round(S.sub * 1.05), { weight: '700', anchor, fill: cfg.accentColor || '#8FD8FF', spacing: 2 })); y += eyebrowH; }
-  for (const ln of hl.lines) { parts.push(txt(x, y, ln, hl.size, { weight: '900', anchor, spacing: 1 })); y += Math.round(hl.size * 1.15); }
+  if (cfg.attentionGrabber) { parts.push(...eyebrow(ctx, x, y, 'start', cfg.attentionGrabber)); y += eyebrowH; }
+  for (const ln of hl.lines) { parts.push(txt(x, y, ln, hl.size, { weight: '900', anchor, spacing: 1, font: ctx.kit.fonts.headline })); y += Math.round(hl.size * 1.15); }
   y += Math.round(S.sub * 0.6);
   if (sub) {
-    for (const ln of sub.lines) { parts.push(txt(x, y, ln, sub.size, { weight: '500', fill: '#D6DAE2', anchor })); y += Math.round(sub.size * 1.4); }
+    for (const ln of sub.lines) { parts.push(txt(x, y, ln, sub.size, { weight: '500', fill: ctx.kit.colors.body, anchor, font: ctx.kit.fonts.body })); y += Math.round(sub.size * 1.4); }
     y += Math.round(S.sub * 0.3);
   }
-  if (cfg.price) { y += Math.round(S.price * 0.75); parts.push(txt(x, y, cfg.price, S.price, { weight: '900', anchor, fill: cfg.accentColor || '#FFFFFF' })); y += Math.round(S.price * 0.7); }
-  for (const b of bl) { parts.push(txt(x, y, `•  ${b}`, S.bullet, { weight: '400', fill: '#E0E4EA', anchor })); y += Math.round(S.bullet * 1.6); }
+  if (cfg.price) { y += Math.round(S.price * 0.75); parts.push(txt(x, y, cfg.price, S.price, { weight: '900', anchor, fill: cfg.accentColor || ctx.kit.colors.hero, font: ctx.kit.fonts.hero })); y += Math.round(S.price * 0.7); }
+  for (const b of bl) { parts.push(txt(x, y, `•  ${b}`, S.bullet, { weight: '400', fill: ctx.kit.colors.body, anchor, font: ctx.kit.fonts.body })); y += Math.round(S.bullet * 1.6); }
   y += Math.round(S.cta * 0.6);
-  parts.push(...ctaPill(ctx, x, y, 'start', S.cta));
+  parts.push(...ctaPill(ctx, x, y, 'start', S.cta, Math.round(H * (cfg.brandFrame ? 0.865 : 0.93))));
   return parts;
 }
 
@@ -346,13 +495,15 @@ function archDominantNumber(ctx: Ctx): string[] {
   if (cfg.headline) {
     const hl = fitText(cfg.headline.toUpperCase(), W - pad * 2, Math.round(S.headline * 0.9));
     let hy = numY - Math.round(H * 0.14) - (hl.lines.length - 1) * Math.round(hl.size * 1.1);
-    // Micro-hook eyebrow above the headline (methodology hierarchy).
-    if (cfg.attentionGrabber) { parts.push(txt(cx, hy - Math.round(hl.size * 1.1), cfg.attentionGrabber.toUpperCase(), Math.round(S.sub * 1.05), { weight: '700', fill: cfg.accentColor || '#8FD8FF', spacing: 2 })); }
-    for (const ln of hl.lines) { parts.push(txt(cx, hy, ln, hl.size, { weight: '800', spacing: 1 })); hy += Math.round(hl.size * 1.1); }
+    // Micro-hook eyebrow above the headline (headline-aware gap — see archLeftColumn).
+    if (cfg.attentionGrabber) { parts.push(...eyebrow(ctx, cx, hy - Math.round(hl.size + S.sub * 1.05), 'middle', cfg.attentionGrabber)); }
+    for (const ln of hl.lines) { parts.push(txt(cx, hy, ln, hl.size, { weight: '800', spacing: 1, font: ctx.kit.fonts.headline })); hy += Math.round(hl.size * 1.1); }
   }
   if (hero) {
     const big = fitText(hero, W * 0.92, Math.round(H * 0.2), 0.5);
-    parts.push(txt(cx, numY + Math.round(big.size * 0.32), hero, big.size, { weight: '900' }));
+    // Glossy accent→white gradient on the giant hero figure (premium "90%" look).
+    parts.push(heroGradientDef('heroNumG', cfg.accentColor || ctx.kit.colors.hero));
+    parts.push(txt(cx, numY + Math.round(big.size * 0.32), hero, big.size, { weight: '900', fill: 'url(#heroNumG)', stroke: false, font: ctx.kit.fonts.hero }));
   }
   const bl = bulletsOf(cfg, 3);
   let by = numY + Math.round(H * 0.11);
@@ -360,10 +511,10 @@ function archDominantNumber(ctx: Ctx): string[] {
     const line = bl.join('   ·   ');
     let bs = S.bullet;
     while (line.length * bs * 0.5 > W - pad * 2 && bs > Math.round(S.bullet * 0.55)) bs = Math.round(bs * 0.92);
-    parts.push(txt(cx, by, line, bs, { weight: '500', fill: '#D6DAE2' }));
+    parts.push(txt(cx, by, line, bs, { weight: '500', fill: ctx.kit.colors.body, font: ctx.kit.fonts.body }));
     by += Math.round(S.bullet * 1.8);
   }
-  parts.push(...ctaPill(ctx, cx, by + Math.round(H * 0.02), 'middle', S.cta));
+  parts.push(...ctaPill(ctx, cx, by + Math.round(H * 0.02), 'middle', S.cta, Math.round(H * (cfg.brandFrame ? 0.865 : 0.93))));
   return parts;
 }
 
@@ -380,25 +531,25 @@ function archTopEditorial(ctx: Ctx): string[] {
   let y = Math.round(H * 0.135);
   // Micro-hook eyebrow gets its OWN slot above the headline (was overlapping —
   // local QA catch).
-  if (cfg.attentionGrabber) { parts.push(txt(pad, y, cfg.attentionGrabber.toUpperCase(), Math.round(S.sub * 1.05), { weight: '700', anchor: 'start', fill: cfg.accentColor || '#8FD8FF', spacing: 2 })); y += Math.round(S.sub * 1.1 + hl.size * 0.78); }
-  for (const ln of hl.lines) { parts.push(txt(pad, y, ln, hl.size, { weight: '900', anchor: 'start', spacing: 1 })); y += Math.round(hl.size * 1.14); }
+  if (cfg.attentionGrabber) { parts.push(...eyebrow(ctx, pad, y, 'start', cfg.attentionGrabber)); y += Math.round(hl.size + S.sub * 1.05); }
+  for (const ln of hl.lines) { parts.push(txt(pad, y, ln, hl.size, { weight: '900', anchor: 'start', spacing: 1, font: ctx.kit.fonts.headline })); y += Math.round(hl.size * 1.14); }
   if (cfg.subheadline && cfg.subheadline.length < 90) {
     // fit to the canvas — a raw single line clipped at the right edge (live QA catch ×2)
     const sub = fitText(cfg.subheadline, W - pad * 2, S.sub, 0.75);
     y += Math.round(S.sub * 0.4);
-    for (const ln of sub.lines) { parts.push(txt(pad, y, ln, sub.size, { weight: '500', fill: '#D6DAE2', anchor: 'start' })); y += Math.round(sub.size * 1.4); }
+    for (const ln of sub.lines) { parts.push(txt(pad, y, ln, sub.size, { weight: '500', fill: ctx.kit.colors.body, anchor: 'start', font: ctx.kit.fonts.body })); y += Math.round(sub.size * 1.4); }
   }
 
   // base: price left, CTA right — or CTA dropped below when a wide pill would
   // run into the price (live QA catch: "$549" collided with a long CTA label).
   let by = Math.round(H * 0.78);
-  if (cfg.price) { parts.push(txt(pad, by, cfg.price, S.price, { weight: '900', anchor: 'start', fill: cfg.accentColor || '#FFFFFF' })); }
+  if (cfg.price) { parts.push(txt(pad, by, cfg.price, S.price, { weight: '900', anchor: 'start', fill: cfg.accentColor || ctx.kit.colors.hero, font: ctx.kit.fonts.hero })); }
   const bl = bulletsOf(cfg, 3);
-  if (bl.length) { let yy = by + Math.round(S.price * 0.4); for (const b of bl) { yy += Math.round(S.bullet * 1.5); parts.push(txt(pad, yy, `•  ${b}`, S.bullet, { weight: '400', fill: '#E0E4EA', anchor: 'start' })); } }
+  if (bl.length) { let yy = by + Math.round(S.price * 0.4); for (const b of bl) { yy += Math.round(S.bullet * 1.5); parts.push(txt(pad, yy, `•  ${b}`, S.bullet, { weight: '400', fill: ctx.kit.colors.body, anchor: 'start', font: ctx.kit.fonts.body })); } }
   const pillW = Math.min(Math.round(W * 0.62), Math.round((cfg.cta || 'Buy Challenge').length * S.cta * 0.62 + 70));
   const priceW = (cfg.price || '').length * S.price * CHARW;
   const fitsBeside = !cfg.price || pad + priceW + 32 <= W - pad - pillW;
-  parts.push(...ctaPill(ctx, W - pad, fitsBeside ? by - Math.round(S.cta * 1.4) : by + Math.round(S.cta * 1.1), 'end', S.cta));
+  parts.push(...ctaPill(ctx, W - pad, fitsBeside ? by - Math.round(S.cta * 1.4) : by + Math.round(S.cta * 1.1), 'end', S.cta, Math.round(H * (cfg.brandFrame ? 0.865 : 0.93))));
   return parts;
 }
 
@@ -416,13 +567,15 @@ function archSideRail(ctx: Ctx): string[] {
   const colW = railW - Math.round(pad * 1.2);
   const hl = fitText((cfg.headline || '').toUpperCase(), colW, Math.round(S.headline * 1.05));
   const bl = bulletsOf(cfg, 4);
-  let bh = hl.lines.length * Math.round(hl.size * 1.15) + (cfg.price ? Math.round(S.price * 1.4) : 0) + bl.length * Math.round(S.bullet * 1.6) + Math.round(S.cta * 3);
-  let y = Math.max(Math.round(H * 0.16), Math.round(H * 0.5 - bh / 2));
-  for (const ln of hl.lines) { parts.push(txt(innerX, y, ln, hl.size, { weight: '900', anchor: 'start' })); y += Math.round(hl.size * 1.15); }
-  if (cfg.price) { y += Math.round(S.price * 0.7); parts.push(txt(innerX, y, cfg.price, S.price, { weight: '900', anchor: 'start', fill: cfg.accentColor || '#FFFFFF' })); y += Math.round(S.price * 0.7); }
-  for (const b of bl) { parts.push(txt(innerX, y, `•  ${b}`, S.bullet, { weight: '400', fill: '#E0E4EA', anchor: 'start' })); y += Math.round(S.bullet * 1.6); }
+  const eyeGap = cfg.attentionGrabber ? Math.round(hl.size + S.sub * 1.05) : 0;
+  let bh = eyeGap + hl.lines.length * Math.round(hl.size * 1.15) + (cfg.price ? Math.round(S.price * 1.4) : 0) + bl.length * Math.round(S.bullet * 1.6) + Math.round(S.cta * 3);
+  let y = Math.max(Math.round(H * 0.16) + eyeGap, Math.round(H * 0.5 - bh / 2) + eyeGap);
+  if (cfg.attentionGrabber) { parts.push(...eyebrow(ctx, innerX, y - eyeGap, 'start', cfg.attentionGrabber)); }
+  for (const ln of hl.lines) { parts.push(txt(innerX, y, ln, hl.size, { weight: '900', anchor: 'start', font: ctx.kit.fonts.headline })); y += Math.round(hl.size * 1.15); }
+  if (cfg.price) { y += Math.round(S.price * 0.7); parts.push(txt(innerX, y, cfg.price, S.price, { weight: '900', anchor: 'start', fill: cfg.accentColor || ctx.kit.colors.hero, font: ctx.kit.fonts.hero })); y += Math.round(S.price * 0.7); }
+  for (const b of bl) { parts.push(txt(innerX, y, `•  ${b}`, S.bullet, { weight: '400', fill: ctx.kit.colors.body, anchor: 'start', font: ctx.kit.fonts.body })); y += Math.round(S.bullet * 1.6); }
   y += Math.round(S.cta * 0.7);
-  parts.push(...ctaPill(ctx, innerX, y, 'start', Math.round(S.cta * 0.95)));
+  parts.push(...ctaPill(ctx, innerX, y, 'start', Math.round(S.cta * 0.95), Math.round(H * (cfg.brandFrame ? 0.865 : 0.93))));
   return parts;
 }
 
@@ -444,16 +597,70 @@ function archMinimalCorner(ctx: Ctx): string[] {
   parts.push(`<rect x="0" y="${sy}" width="${W}" height="${Math.round(H * 0.38)}" fill="url(#mc)"/>`);
 
   const hl = fitText((cfg.headline || '').toUpperCase(), colW, Math.round(S.headline * 1.1));
-  const blockH = hl.lines.length * Math.round(hl.size * 1.15) + (cfg.price ? Math.round(S.price * 1.3) : 0) + Math.round(S.cta * 3);
-  let y = bottom ? Math.round(H * 0.9 - blockH) : Math.round(H * 0.16);
-  for (const ln of hl.lines) { parts.push(txt(x, y, ln, hl.size, { weight: '900', anchor, spacing: 1 })); y += Math.round(hl.size * 1.15); }
-  if (cfg.price) { y += Math.round(S.price * 0.7); parts.push(txt(x, y, cfg.price, S.price, { weight: '900', anchor })); y += Math.round(S.price * 0.55); }
+  const eyeGap = cfg.attentionGrabber ? Math.round(hl.size + S.sub * 1.05) : 0;
+  const blockH = eyeGap + hl.lines.length * Math.round(hl.size * 1.15) + (cfg.price ? Math.round(S.price * 1.3) : 0) + Math.round(S.cta * 3);
+  let y = (bottom ? Math.round(H * 0.9 - blockH) : Math.round(H * 0.16)) + eyeGap;
+  if (cfg.attentionGrabber) { parts.push(...eyebrow(ctx, x, y - eyeGap, anchor, cfg.attentionGrabber)); }
+  for (const ln of hl.lines) { parts.push(txt(x, y, ln, hl.size, { weight: '900', anchor, spacing: 1, font: ctx.kit.fonts.headline })); y += Math.round(hl.size * 1.15); }
+  if (cfg.price) { y += Math.round(S.price * 0.7); parts.push(txt(x, y, cfg.price, S.price, { weight: '900', anchor, fill: cfg.accentColor || ctx.kit.colors.hero, font: ctx.kit.fonts.hero })); y += Math.round(S.price * 0.55); }
   y += Math.round(S.cta * 0.6);
-  parts.push(...ctaPill(ctx, x, y, leftSide ? 'start' : 'end', S.cta));
+  parts.push(...ctaPill(ctx, x, y, leftSide ? 'start' : 'end', S.cta, Math.round(H * (cfg.brandFrame ? 0.865 : 0.93))));
+  return parts;
+}
+
+// F) Z-PATTERN — elements arranged along the natural reading Z so the eye flows
+// in one clean path: logo (top-left) → WE ARE TRADERS badge (top-right) → diagonal
+// down through the headline + lit hero → CTA (bottom-right, the terminal action the
+// eye lands on last). Copy hugs the TOP-LEFT, the hero breathes on the right/centre,
+// bullets start the bottom stroke on the LEFT and the CTA closes it on the RIGHT.
+// An accent underline under the headline both adds colour pop and points the eye
+// along the diagonal.
+function archZPattern(ctx: Ctx): string[] {
+  const { W, H, pad, cfg, txt, S } = ctx;
+  const parts: string[] = [];
+  const colW = Math.round(W * 0.6);
+  const acc = cfg.accentColor || ctx.kit.colors.accent;
+  // Diagonal scrim: darkest top-left → clears toward the lit hero (bottom-right).
+  parts.push(linearScrim('zTop', 0, 0, 1, 1, [[0, 0.84], [48, 0.3], [100, 0]]));
+  parts.push(`<rect x="0" y="0" width="${W}" height="${Math.round(H * 0.55)}" fill="url(#zTop)"/>`);
+  // Bottom band scrim (behind bullets + CTA — the bottom stroke of the Z).
+  parts.push(linearScrim('zBot', 0, 1, 0, 0, [[0, 0.9], [100, 0]]));
+  parts.push(`<rect x="0" y="${Math.round(H * 0.6)}" width="${W}" height="${Math.round(H * 0.4)}" fill="url(#zBot)"/>`);
+
+  // ── Top-left cluster: eyebrow → headline (+accent underline) → subheadline ──
+  const hl = fitText((cfg.headline || '').toUpperCase(), colW, Math.round(S.headline * 1.28));
+  let y = Math.round(H * 0.145);
+  if (cfg.attentionGrabber) { parts.push(...eyebrow(ctx, pad, y, 'start', cfg.attentionGrabber)); y += Math.round(hl.size + S.sub * 1.05); }
+  let lastLineW = 0;
+  for (const ln of hl.lines) {
+    parts.push(txt(pad, y, ln, hl.size, { weight: '900', anchor: 'start', spacing: 1, font: ctx.kit.fonts.headline }));
+    lastLineW = ln.length * hl.size * CHARW;
+    y += Math.round(hl.size * 1.13);
+  }
+  // Accent underline flourish beneath the headline — colour pop + eye guide.
+  parts.push(`<rect x="${pad}" y="${y - Math.round(hl.size * 0.5)}" width="${Math.round(Math.min(colW, Math.max(lastLineW * 0.5, hl.size * 2.2)))}" height="${Math.max(4, Math.round(hl.size * 0.09))}" rx="2" fill="${acc}"/>`);
+  y += Math.round(hl.size * 0.2);
+  if (cfg.subheadline && cfg.subheadline.length < 100) {
+    const sub = fitText(cfg.subheadline, colW, S.sub, 0.75);
+    y += Math.round(S.sub * 0.7);
+    for (const ln of sub.lines) { parts.push(txt(pad, y, ln, sub.size, { weight: '500', fill: ctx.kit.colors.body, anchor: 'start', font: ctx.kit.fonts.body })); y += Math.round(sub.size * 1.4); }
+  }
+  if (cfg.price) { y += Math.round(S.price * 0.4); parts.push(heroGradientDef('zPriceG', acc)); parts.push(txt(pad, y, cfg.price, S.price, { weight: '900', anchor: 'start', fill: 'url(#zPriceG)', stroke: false, font: ctx.kit.fonts.hero })); }
+
+  // ── Bottom stroke: bullets on the LEFT, CTA anchored BOTTOM-RIGHT ──
+  const trustTop = Math.round(H * (cfg.brandFrame ? 0.86 : 0.92));
+  const ctaY = trustTop - Math.round(S.cta * 0.6);
+  const bl = bulletsOf(cfg, 3);
+  if (bl.length) {
+    let by = ctaY - Math.round(S.cta * 0.8) - (bl.length - 1) * Math.round(S.bullet * 1.5);
+    for (const b of bl) { parts.push(txt(pad, by, `•  ${b}`, S.bullet, { weight: '400', fill: ctx.kit.colors.body, anchor: 'start', font: ctx.kit.fonts.body })); by += Math.round(S.bullet * 1.5); }
+  }
+  parts.push(...ctaPill(ctx, W - pad, ctaY, 'end', S.cta, trustTop));
   return parts;
 }
 
 const RENDERERS: Record<LayoutArchetype, (c: Ctx) => string[]> = {
+  'z-pattern': archZPattern,
   'left-column': archLeftColumn,
   'dominant-number': archDominantNumber,
   'top-editorial': archTopEditorial,
@@ -513,26 +720,43 @@ export async function applyTextOverlay(imageDataUri: string, config: TextOverlay
       }
     }
 
+    // STYLE KIT — the fonts/colours/decoration personality for this creative.
+    // Explicit id honoured; else auto-rotated so consecutive creatives differ.
+    const kit = getStyleKit(config.styleKit) || pickStyleKit(config.styleSeed || 0);
+    console.log(`[TextOverlay] styleKit=${kit.id} (hero=${kit.fonts.hero}, headline=${kit.fonts.headline}, decor=${kit.decor})`);
+
     const regions = await analyzePlate(imageBuffer);
     const requested = resolveLayout(config.layout);
-    const archetype = requested === 'auto' ? pickArchetype(regions) : requested;
+    const archetype = requested === 'auto' ? pickArchetype(regions, config) : requested;
     console.log(`[TextOverlay] ${width}x${height} | archetype=${archetype} | calmSide=${regions.calmSide} calmCorner=${regions.calmCorner} subjectMid=${regions.subjectInMiddle}`);
 
     const pad = Math.round(width * 0.06);
     const cx = Math.round(width / 2);
     const S = {
       headline: Math.round(height * 0.045),
-      price: Math.round(height * 0.085),
+      price: Math.round(height * 0.085 * kit.heroScale), // kit size-drama
       sub: Math.round(height * 0.023),
       bullet: Math.round(height * 0.022),
       cta: Math.round(height * 0.026),
     };
     const disclaimerSize = Math.round(height * 0.0105);
-    const txt = makeTxt();
+    // Bind the kit's headline font + colour as the default; per-call `font`
+    // overrides pick the hero/accent/body families.
+    const txt = makeTxt(`'${kit.fonts.headline}', Arial, sans-serif`, kit.colors.headline);
     const svgParts: string[] = [];
 
+    // 0) Optional code-drawn background wash for colour-block "poster" kits.
+    if (kit.bg) {
+      svgParts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="${kit.bg.color}"/>`);
+      if (kit.bg.texture === 'rays') {
+        svgParts.push(...decorLayer(width, height, kit).filter((s) => s.includes('rayc') || s.includes('<line')));
+      }
+    }
+    // Decoration accents (confetti/stars/orbs/rays) behind the copy.
+    if (kit.decor !== 'none') svgParts.push(...decorLayer(width, height, kit));
+
     // 1) Archetype copy (scrims + text) — drawn first so branding sits on top.
-    const ctx: Ctx = { W: width, H: height, pad, cx, cfg: config, R: regions, txt, S };
+    const ctx: Ctx = { W: width, H: height, pad, cx, cfg: config, R: regions, txt, S, kit };
     svgParts.push(...RENDERERS[archetype](ctx));
 
     // 2) Brand band: logo top-left + tagline top-right (guardrail — always lands).
@@ -541,7 +765,10 @@ export async function applyTextOverlay(imageDataUri: string, config: TextOverlay
     const brandCenterY = brandTop + Math.round(brandLogoH / 2);
     const isBrightLogoArea = regions.corners.tl > 150;
     const drawLogo = config.drawLogo !== false;
-    const logoPath = path.join(process.cwd(), 'public', 'holaprime-logo.png');
+    // REAL brand asset, variant by corner brightness: black wordmark on light
+    // plates, white on dark. Replaces the retired AI-approximation
+    // (holaprime-logo.png) + the white-plate hack it needed (2026-07-13).
+    const logoPath = path.join(process.cwd(), 'public', 'brand', isBrightLogoArea ? 'logo-dark.png' : 'logo-light.png');
     let logoImageBuffer: Buffer | null = null;
     let logoImgW = 0, logoImgH = 0, hasLogoImage = false;
     try {
@@ -552,10 +779,7 @@ export async function applyTextOverlay(imageDataUri: string, config: TextOverlay
       }
     } catch { hasLogoImage = false; }
 
-    if (hasLogoImage && isBrightLogoArea) {
-      const m = Math.round(height * 0.012);
-      svgParts.push(`<rect x="${pad - m}" y="${brandTop - m}" width="${logoImgW + 2 * m}" height="${logoImgH + 2 * m}" rx="12" fill="#FFFFFF"/>`);
-    } else if (drawLogo && !hasLogoImage) {
+    if (drawLogo && !hasLogoImage) {
       const scale = brandLogoH / 95;
       const fg = isBrightLogoArea ? '#000000' : '#FFFFFF';
       svgParts.push(`<g transform="translate(${pad}, ${brandTop}) scale(${scale})"><g font-family="Arial,Helvetica,sans-serif" font-weight="900" font-size="44" fill="${fg}" letter-spacing="-2">${!isBrightLogoArea ? `<g fill="rgba(0,0,0,0.5)"><text x="2" y="34">h</text><text x="68" y="34">la</text><text x="2" y="72">prime</text></g>` : ''}<text x="0" y="32">h</text><circle cx="45" cy="18" r="15" fill="#00d4ff"/><text x="66" y="32">la</text><text x="0" y="70">prime</text></g></g>`);

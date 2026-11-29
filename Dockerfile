@@ -43,6 +43,9 @@ COPY --from=builder /app/public ./public
 #   config/       → active-offers.json (compliance gate; API writes it)
 COPY --from=builder --chown=nextjs:nodejs /app/assets ./assets
 COPY --from=builder --chown=nextjs:nodejs /app/config ./config
+#   scripts/      → sync-meta-ads.js is require()'d at RUNTIME by the daily
+#                   Meta-sync API route (Cloud Scheduler → POST /api/sync-meta)
+COPY --from=builder --chown=nextjs:nodejs /app/scripts ./scripts
 
 # Standalone server (server.js at /app → process.cwd() = /app, matching the
 # assets/config/public paths above)

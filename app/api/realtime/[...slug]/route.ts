@@ -4,6 +4,7 @@ import { analyzeAd } from "@/server/realtime-services/claudeAnalyzer";
 import { connectDB, saveAnalysis } from "@/server/realtime-services/mongoService";
 import { saveMetaAnalysis } from "@/server/realtime-services/saveMetaAnalysis";
 import { enrichAndSaveForAd } from "@/server/realtime-services/metaInsightsEnrich";
+import { deriveDimensionScores } from "@/server/realtime-services/deriveDimensionScores";
 import clientPromise from "@/server/mongodb-client";
 import { requireSession } from "@/server/api-auth";
 import fs from "fs";
@@ -285,10 +286,10 @@ export async function POST(req: NextRequest, { params }: { params: any }) {
             logDebug(`Analyzing ${platform.toUpperCase()} ad: ${adId} | image: ${imageUrl ? "yes" : "no"}`);
 
             // Run AI analysis via Claude (v2 prop-firm-aware analyzer)
-            const analysis = await analyzeAd(
+            const analysis = deriveDimensionScores(await analyzeAd(
                 { ...adData, platform },
                 imageUrl
-            );
+            ));
 
             // Save to the RIGHT collection based on platform
             try {
@@ -312,10 +313,14 @@ export async function POST(req: NextRequest, { params }: { params: any }) {
         // Re-analyze call then has these fields available for stage diagnosis.
         if (slug.length === 3 && slug[0] === "ads" && slug[2] === "enrich") {
             const adId = slug[1];
-            logDebug(`Enriching Meta ad: ${adId} (Phase-2 metrics from Insights API)`);
+            const body = await req.json().catch(() => ({} as any));
+            const since = body?.since;
+            const until = body?.until;
+            const hasWindow = typeof since === "string" && typeof until === "string" && since && until;
+            logDebug(`Enriching Meta ad: ${adId} (Phase-2 metrics from Insights API)${hasWindow ? ` | window ${since}→${until}` : ""}`);
 
             try {
-                const enriched = await enrichAndSaveForAd(adId);
+                const enriched = await enrichAndSaveForAd(adId, hasWindow ? { timeRange: { since, until } } : {});
                 if (!enriched) {
                     return jsonResponse({
                         success: false,
@@ -338,6 +343,14 @@ export async function POST(req: NextRequest, { params }: { params: any }) {
         if (slug.length === 3 && slug[0] === "ads" && slug[2] === "reanalyze") {
             const adId = slug[1];
 
+            // Optional calendar window from the client: { since, until } as
+            // YYYY-MM-DD. When present, we pull that window's live metrics from
+            // Meta and analyze against them instead of the doc's lifetime figures.
+            const body = await req.json().catch(() => ({} as any));
+            const since = body?.since;
+            const until = body?.until;
+            const hasWindow = typeof since === "string" && typeof until === "string" && since && until;
+
             const client = await clientPromise;
             const db = client.db(process.env.MONGODB_DB || "reddit_data");
             const adDoc: any = await db.collection("creative_data").findOne({ adId: String(adId) });
@@ -346,16 +359,54 @@ export async function POST(req: NextRequest, { params }: { params: any }) {
                 return jsonResponse({ success: false, error: `Ad ${adId} not found in creative_data` }, 404);
             }
 
-            const imageUrl = adDoc.thumbnailUrl || adDoc.imageUrl || adDoc.src || null;
-            logDebug(`Re-analyzing META ad: ${adId} (v2 prompt) | image: ${imageUrl ? "yes" : "no"}`);
+            // Refresh metrics before analyzing. A windowed pull writes liveWindow
+            // and returns the window's topline so the analyzer sees those numbers.
+            let windowMetrics: any = null;
+            try {
+                const enriched = await enrichAndSaveForAd(
+                    adId,
+                    hasWindow ? { timeRange: { since, until } } : {}
+                );
+                if (enriched?.liveWindow) windowMetrics = enriched.liveWindow;
+            } catch (enrichErr: any) {
+                logDebug(`Enrich-before-reanalyze skipped for ${adId}: ${enrichErr.message}`);
+            }
 
-            const analysis = await analyzeAd(
-                { ...adDoc, platform: "meta" },
-                imageUrl
-            );
+            const imageUrl = adDoc.thumbnailUrl || adDoc.imageUrl || adDoc.src || null;
+            logDebug(`Re-analyzing META ad: ${adId} (v2 prompt) | image: ${imageUrl ? "yes" : "no"}${hasWindow ? ` | window ${since}→${until}` : ""}`);
+
+            // Overlay windowed topline onto the ad object the analyzer receives so
+            // its diagnosis reflects the selected date range (not lifetime).
+            const analyzerInput: any = { ...adDoc, platform: "meta" };
+            if (windowMetrics) {
+                for (const k of ["spend", "impressions", "clicks", "ctr", "cpc", "cpm", "reach", "frequency", "roas"]) {
+                    if (windowMetrics[k] !== null && windowMetrics[k] !== undefined) analyzerInput[k] = windowMetrics[k];
+                }
+            }
+
+            const analysis = deriveDimensionScores(await analyzeAd(analyzerInput, imageUrl));
+            const analyzedAt = new Date().toISOString();
+            const windowKey = hasWindow ? `${since}_${until}` : "lifetime";
 
             try {
-                await saveMetaAnalysis(adId, analysis);
+                if (hasWindow) {
+                    // Windowed run: cache the full snapshot under windowAnalyses[key]
+                    // so switching back to this exact window recalls it instantly
+                    // WITHOUT re-analyzing. The root doc (lifetime/default) is left
+                    // untouched so the grid + default view stay stable.
+                    await db.collection("creative_data").updateMany(
+                        { adId: String(adId) },
+                        { $set: { [`windowAnalyses.${windowKey}`]: { analysis, windowMetrics, since, until, analyzedAt } } }
+                    );
+                } else {
+                    // Lifetime / default run: this is the canonical analysis, written
+                    // to the root fields (what the grid + first-open view read).
+                    await saveMetaAnalysis(adId, analysis);
+                    await db.collection("creative_data").updateMany(
+                        { adId: String(adId) },
+                        { $set: { "windowAnalyses.lifetime": { analysis, windowMetrics: null, since: null, until: null, analyzedAt } } }
+                    );
+                }
             } catch (saveErr: any) {
                 logDebug(`Warning: re-analysis save failed: ${saveErr.message}`);
                 return jsonResponse({
@@ -365,10 +416,10 @@ export async function POST(req: NextRequest, { params }: { params: any }) {
                 }, 500);
             }
 
-            return jsonResponse({ success: true, data: { analysis } });
+            return jsonResponse({ success: true, data: { analysis, windowMetrics, windowKey, analyzedAt } });
         }
 
-        // Generic analyze endpoint: POST /api/realtime/analyze  
+        // Generic analyze endpoint: POST /api/realtime/analyze
         if (path === "analyze") {
             const body = await req.json();
             const { ad, platform } = body;

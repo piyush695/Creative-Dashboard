@@ -24,13 +24,199 @@ import sharp from 'sharp';
 import fs from 'fs';
 import path from 'path';
 
+// LEGACY — the old AI-generated approximation (public/holaprime-logo.png) is
+// RETIRED per 2026-07-13: every lane now composites the REAL brand asset,
+// picked by background brightness (white wordmark on dark plates, the official
+// black wordmark on light plates). Do not point anything back at the old file.
 const LOGO_FILENAME = 'holaprime-logo.png';
+
+/** Real brand logo path by background: light background → black wordmark. */
+export function brandLogoPath(lightBackground: boolean): string {
+  return path.join(process.cwd(), 'public', 'brand', lightBackground ? 'logo-dark.png' : 'logo-light.png');
+}
+
+/** Mean luminance (0-255) of a region of the plate — used to pick furniture ink. */
+async function regionLuminance(
+  base: sharp.Sharp,
+  box: { left: number; top: number; width: number; height: number },
+): Promise<number> {
+  try {
+    const stats = await base.clone().extract(box).stats();
+    const [r, g, b] = stats.channels;
+    return 0.2126 * (r?.mean ?? 0) + 0.7152 * (g?.mean ?? 0) + 0.0722 * (b?.mean ?? 0);
+  } catch {
+    return 0; // treat as dark → white furniture (today's default)
+  }
+}
 
 /**
  * Get the resolved logo path from the public directory.
  */
 function getLogoPath(): string {
   return path.join(process.cwd(), 'public', LOGO_FILENAME);
+}
+
+/**
+ * PREMIUM 3D MODE — composite the real white logo TOP-CENTRE onto a creative whose
+ * plate reserved a clean top strip. The one-shot image model renders the whole
+ * designed creative (text + 3D hero); we drop the EXACT logo on top so it's
+ * pixel-correct rather than the model's approximation.
+ */
+export async function applyLogoTopCenter(imageDataUri: string): Promise<string> {
+  try {
+    const data = imageDataUri.includes(',') ? imageDataUri.split(',')[1] : imageDataUri;
+    const base = sharp(Buffer.from(data, 'base64'));
+    const meta = await base.metadata();
+    const W = meta.width || 1024, H = meta.height || 1536;
+    const lightLogo = path.join(process.cwd(), 'public', 'brand', 'logo-light.png');
+    let logoBuf: Buffer;
+    if (fs.existsSync(lightLogo)) {
+      logoBuf = await sharp(lightLogo).resize({ height: Math.round(H * 0.05) }).png().toBuffer();
+    } else {
+      logoBuf = await renderLogoFromSvg(Math.round(W * 0.18));
+    }
+    const lm = await sharp(logoBuf).metadata();
+    const left = Math.round((W - (lm.width || 0)) / 2);
+    const top = Math.round(H * 0.037);
+    const out = await base.composite([{ input: logoBuf, left, top }]).png().toBuffer();
+    console.log('[LogoTopCenter] ✓ real logo composited top-centre');
+    return `data:image/png;base64,${out.toString('base64')}`;
+  } catch (e: any) {
+    console.warn('[LogoTopCenter] failed (non-blocking):', e?.message);
+    return imageDataUri;
+  }
+}
+
+function escXml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function wrapLine(text: string, maxChars: number): string[] {
+  const words = text.split(/\s+/);
+  const lines: string[] = [];
+  let cur = '';
+  for (const w of words) {
+    if ((cur + ' ' + w).trim().length > maxChars && cur) { lines.push(cur.trim()); cur = w; }
+    else cur = (cur + ' ' + w).trim();
+  }
+  if (cur) lines.push(cur.trim());
+  return lines;
+}
+
+/**
+ * PREMIUM 3D brand frame — composites the fixed brand furniture in CODE (never
+ * baked): real logo TOP-LEFT, a "#WeAreTraders" pill TOP-RIGHT, and the EXACT
+ * legal disclaimer along the bottom. Replaces the model-rendered website
+ * watermark so the legal line is always correct (baked text typos it — see the
+ * "Denlal / Trustpliot" reference). Positions match Hola Prime's standard frame.
+ */
+export async function applyPremiumBrandFrame(imageDataUri: string, disclaimer: string): Promise<string> {
+  try {
+    const data = imageDataUri.includes(',') ? imageDataUri.split(',')[1] : imageDataUri;
+    const base = sharp(Buffer.from(data, 'base64'));
+    const meta = await base.metadata();
+    const W = meta.width || 1024, H = meta.height || 1536;
+    const m = Math.round(W * 0.035);
+
+    // Background-aware furniture ink: sample the top band (logo + pill) and the
+    // bottom band (badge + disclaimer) so the frame stays legible on LIGHT
+    // plates (comic/pop-art styles) as well as the usual dark ones.
+    const topLum = await regionLuminance(base, { left: 0, top: 0, width: W, height: Math.max(1, Math.round(H * 0.12)) });
+    const botLum = await regionLuminance(base, { left: 0, top: Math.max(0, H - Math.round(H * 0.12)), width: W, height: Math.max(1, Math.round(H * 0.12)) });
+    const topLight = topLum > 140, botLight = botLum > 140;
+    const inkTop = topLight ? '#111111' : '#FFFFFF';
+    const inkBot = botLight ? '#111111' : '#FFFFFF';
+
+    // Logo top-left — REAL asset, variant by background (black wordmark on light)
+    const logoAsset = brandLogoPath(topLight);
+    const logoBuf = fs.existsSync(logoAsset)
+      ? await sharp(logoAsset).resize({ height: Math.round(H * 0.045) }).png().toBuffer()
+      : await renderLogoFromSvg(Math.round(W * 0.17));
+
+    // #WeAreTraders pill top-right
+    const watText = '#WeAreTraders';
+    const pf = Math.round(H * 0.016);
+    const pillW = Math.round(watText.length * pf * 0.6 + pf * 2.4);
+    const pillH = Math.round(pf * 2.1);
+    const pillX = W - pillW - m, pillY = m;
+
+    // Legal disclaimer — exact, wrapped, along the very bottom. Conservative width
+    // math (chars are ~0.62·fontsize wide + spacing) with a 10% side margin so the
+    // line never clips at the canvas edge.
+    const df = Math.round(H * 0.0104);
+    const usable = W - Math.round(W * 0.10);
+    const maxChars = Math.floor(usable / (df * 0.62));
+    const dLines = wrapLine(disclaimer.toUpperCase(), maxChars).slice(0, 3);
+    const dLineH = Math.round(df * 1.35);
+    const dFirstY = H - Math.round(H * 0.02) - (dLines.length - 1) * dLineH;
+    // ── Bottom BRAND BAR: a solid dark band behind badge + disclaimer so the
+    //    composited assets NEVER visually collide with the creative's own text,
+    //    characters or CTA (live failure: Trustpilot over "Buy Challenge" on the
+    //    comic style). On dark plates it is near-invisible; on light/busy plates
+    //    it reads as the standard brand bottom bar — the same device the
+    //    approved human-made references use. Bottom ink is therefore always
+    //    white on the bar. ──
+    const dSvg = dLines.map((ln, i) => `<text x="${W / 2}" y="${dFirstY + i * dLineH}" font-family="Montserrat, Arial, sans-serif" font-size="${df}" font-weight="500" fill="#FFFFFF" fill-opacity="0.72" text-anchor="middle" letter-spacing="0.3">${escXml(ln)}</text>`).join('');
+
+    // Trust badge — Trustpilot (bottom-LEFT), sitting just ABOVE the disclaimer,
+    // inside the brand bar (light art — the bar guarantees dark backing).
+    // Deloitte badge REMOVED per 2026-07-13 request — do not re-add.
+    const tpH = Math.round(H * 0.019);
+    const tpPath = path.join(process.cwd(), 'public', 'brand', 'trustpilot-light.png');
+    const tpBuf = fs.existsSync(tpPath) ? await sharp(tpPath).resize({ height: tpH }).png().toBuffer() : null;
+    const badgeY = (dFirstY - df) - Math.round(H * 0.022) - tpH;
+    const barTop = badgeY - Math.round(H * 0.012);
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+      <rect x="0" y="${barTop}" width="${W}" height="${H - barTop}" fill="#0A0B10" fill-opacity="0.88"/>
+      <rect x="${pillX}" y="${pillY}" width="${pillW}" height="${pillH}" rx="${pillH / 2}" fill="none" stroke="${inkTop}" stroke-width="2" stroke-opacity="0.85"/>
+      <text x="${pillX + pillW / 2}" y="${pillY + pillH * 0.7}" font-family="Montserrat, Arial, sans-serif" font-size="${pf}" font-weight="600" fill="${inkTop}" text-anchor="middle" letter-spacing="0.4">${escXml(watText)}</text>
+      ${dSvg}
+    </svg>`;
+
+    // Order matters: the SVG (with the bottom brand bar) goes DOWN FIRST so the
+    // Trustpilot PNG and logo composite ON TOP of the bar, never under it.
+    const comps: any[] = [{ input: Buffer.from(svg), left: 0, top: 0 }];
+    comps.push({ input: logoBuf, left: m, top: m });
+    if (tpBuf) comps.push({ input: tpBuf, left: m, top: badgeY });
+
+    const out = await base.composite(comps).png().toBuffer();
+    console.log('[PremiumBrandFrame] ✓ logo TL + #WeAreTraders TR + Trustpilot + disclaimer composited (no Deloitte)');
+    return `data:image/png;base64,${out.toString('base64')}`;
+  } catch (e: any) {
+    console.warn('[PremiumBrandFrame] failed (non-blocking):', e?.message);
+    return imageDataUri;
+  }
+}
+
+/**
+ * Composite the "Zero Payout Denial" trust stamp (public/brand/zero-payout-denial.png,
+ * white on transparent) as a corner seal — used only on payout/trust creatives
+ * where it reinforces the message. Sits above the bottom watermark by default.
+ */
+export async function applyZeroPayoutStamp(
+  imageDataUri: string,
+  opts: { corner?: 'br' | 'bl'; scale?: number } = {},
+): Promise<string> {
+  try {
+    const stampPath = path.join(process.cwd(), 'public', 'brand', 'zero-payout-denial.png');
+    if (!fs.existsSync(stampPath)) { console.warn('[ZeroPayoutStamp] asset missing — skipping'); return imageDataUri; }
+    const data = imageDataUri.includes(',') ? imageDataUri.split(',')[1] : imageDataUri;
+    const base = sharp(Buffer.from(data, 'base64'));
+    const meta = await base.metadata();
+    const W = meta.width || 1024, H = meta.height || 1536;
+    const size = Math.round(H * (opts.scale ?? 0.16));
+    const stampBuf = await sharp(stampPath).resize(size, size, { fit: 'inside' }).png().toBuffer();
+    const m = Math.round(H * 0.03);
+    const corner = opts.corner ?? 'br';
+    const left = corner === 'bl' ? m : W - size - m;
+    const top = H - size - Math.round(H * 0.08) - m; // clear of the bottom watermark
+    const out = await base.composite([{ input: stampBuf, left, top }]).png().toBuffer();
+    console.log(`[ZeroPayoutStamp] ✓ composited (${corner})`);
+    return `data:image/png;base64,${out.toString('base64')}`;
+  } catch (e: any) {
+    console.warn('[ZeroPayoutStamp] failed (non-blocking):', e?.message);
+    return imageDataUri;
+  }
 }
 
 /**
@@ -197,38 +383,26 @@ export async function applyLogoOverlay(
     const logoMaxW = Math.round(width * 0.30);
     const paddingLeft = Math.round(width * 0.055);
 
-    // ── Load logo: prefer PNG file, fall back to SVG render ──
+    // ── Load the REAL brand logo (transparent PNG), variant picked by the
+    //    plate's top-left brightness: dark plate → white wordmark, light plate
+    //    (e.g. the yellow comic style) → the official black wordmark. Replaces
+    //    the retired AI-approximation (holaprime-logo.png) + its black-removal
+    //    hack, which was the "old stale logo" on reference creatives. ──
     let logoBuffer: Buffer;
-    const logoPath = getLogoPath();
+    const cornerLum = await regionLuminance(sharp(imageBuffer), {
+      left: 0, top: 0,
+      width: Math.max(1, Math.round(width * 0.32)),
+      height: Math.max(1, Math.round(height * 0.12)),
+    });
+    const logoPath = brandLogoPath(cornerLum > 140);
 
     if (fs.existsSync(logoPath)) {
-      // Process the logo PNG:
-      // 1. Make the solid black background transparent (near-black → alpha 0)
-      // 2. TRIM the now-transparent padding so the wordmark hugs the corner
-      // 3. Resize INTO the brand band (height-constrained, width-capped)
-      const rawLogo = await sharp(logoPath)
-        .ensureAlpha()  // Ensure RGBA channels exist
-        .raw()
-        .toBuffer({ resolveWithObject: true });
-
-      const { data, info } = rawLogo;
-      const { channels } = info;
-
-      // Make near-black pixels transparent (threshold: RGB all < 40)
-      const BLACK_THRESHOLD = 40;
-      for (let i = 0; i < data.length; i += channels) {
-        const r = data[i], g = data[i + 1], b = data[i + 2];
-        if (r < BLACK_THRESHOLD && g < BLACK_THRESHOLD && b < BLACK_THRESHOLD) {
-          data[i + 3] = 0;  // Set alpha to 0 (fully transparent)
-        }
-      }
-
-      logoBuffer = await sharp(data, { raw: { width: info.width, height: info.height, channels } })
-        .trim()  // strip the transparent padding so the logo sits flush in the corner
+      logoBuffer = await sharp(logoPath)
+        .trim()  // hug the corner: strip any transparent padding
         .resize({ width: logoMaxW, height: logoMaxH, fit: 'inside', withoutEnlargement: true })
         .png()
         .toBuffer();
-      console.log(`[LogoOverlay] Loaded PNG logo → black removed, trimmed, fit into ${logoMaxW}x${logoMaxH} band`);
+      console.log(`[LogoOverlay] Loaded REAL brand logo (${cornerLum > 140 ? 'black wordmark — light plate' : 'white wordmark — dark plate'}) into ${logoMaxW}x${logoMaxH} band`);
     } else {
       logoBuffer = await renderLogoFromSvg(Math.min(logoMaxW, Math.round(logoMaxH * 1.8)));
       console.log(`[LogoOverlay] Rendered SVG logo → band ${logoMaxH}px tall`);
@@ -242,32 +416,14 @@ export async function applyLogoOverlay(
 
     const composites: sharp.OverlayOptions[] = [];
 
-    // ── Natural Blending: Soft Shadow/Glow ──
-    // Instead of a solid black rectangle, we use a soft radial gradient shadow.
-    // This allows the logo to pop while blending naturally with the background.
+    // The dark radial "shadow blob" that used to sit behind the logo is GONE —
+    // it was a legibility hack for the retired fake logo and read as a dirty
+    // smudge on light plates. The real asset is variant-matched to the
+    // background, so it needs no backing.
     const logoMeta = await sharp(logoBuffer).metadata();
     const logoH = logoMeta.height || logoMaxH;
     // Vertically center the logo on the brand line so it aligns with #WeAreTraders.
     const paddingTop = Math.max(0, brandLineCenterY - Math.round(logoH / 2));
-    const bgW = (logoMeta.width || logoMaxW) + 80;
-    const bgH = logoH + 80;
-
-    const shadowSvg = `<svg width="${bgW}" height="${bgH}" xmlns="http://www.w3.org/2000/svg">
-      <defs>
-        <radialGradient id="shadow" cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stop-color="black" stop-opacity="0.7"/>
-          <stop offset="100%" stop-color="black" stop-opacity="0"/>
-        </radialGradient>
-      </defs>
-      <rect width="${bgW}" height="${bgH}" fill="url(#shadow)"/>
-    </svg>`;
-
-    composites.push({
-      input: Buffer.from(shadowSvg),
-      top: Math.max(0, paddingTop - 40),
-      left: Math.max(0, paddingLeft - 40),
-      blend: 'over',
-    });
 
     // ── Composite the logo at top-left ──
     composites.push({

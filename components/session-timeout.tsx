@@ -25,6 +25,12 @@ export function SessionTimeout() {
     useEffect(() => {
         if (!session) return
 
+        // Arm fresh: the ref was initialised at page-load, which may be long
+        // before sign-in (login page left open). Without this reset the first
+        // inactivity check after login sees a stale timestamp and instantly
+        // signs the user back out.
+        lastActivityRef.current = Date.now()
+
         const checkInactivity = () => {
             const now = Date.now()
             if (now - lastActivityRef.current >= INACTIVITY_TIMEOUT) {
@@ -40,11 +46,40 @@ export function SessionTimeout() {
             }
         }
 
-        // Set up events to track activity
-        const events = ["mousemove", "mousedown", "keypress", "scroll", "touchstart"]
+        // Set up events to track activity. `keydown` (not the deprecated
+        // `keypress`) so every key — including arrows/Tab/shortcuts — counts as
+        // typing, and `click` so any interaction resets the timer.
+        const events = ["mousemove", "mousedown", "click", "keydown", "scroll", "touchstart"]
         events.forEach(event => {
             window.addEventListener(event, handleActivity)
         })
+
+        // Count network requests as activity too. A user watching a long-running
+        // generation is "actively using" the app even without mouse/keyboard
+        // events, so an in-flight request must keep the session alive. We exclude
+        // next-auth's own session endpoint — otherwise the update() call below (and
+        // its focus-refetch) would register as activity and the inactivity timer
+        // could never elapse.
+        const originalFetch = window.fetch
+        window.fetch = function (this: unknown, ...args: Parameters<typeof fetch>) {
+            try {
+                const input = args[0]
+                const url =
+                    typeof input === "string"
+                        ? input
+                        : input instanceof URL
+                            ? input.href
+                            : input instanceof Request
+                                ? input.url
+                                : ""
+                if (!url.includes("/api/auth/")) {
+                    handleActivity()
+                }
+            } catch {
+                /* never let activity tracking break a request */
+            }
+            return originalFetch.apply(this, args)
+        }
 
         // Check for inactivity every minute
         timerRef.current = setInterval(checkInactivity, 60 * 1000)
@@ -56,6 +91,7 @@ export function SessionTimeout() {
             events.forEach(event => {
                 window.removeEventListener(event, handleActivity)
             })
+            window.fetch = originalFetch
             if (timerRef.current) clearInterval(timerRef.current)
             if (refreshTimerRef.current) clearInterval(refreshTimerRef.current)
         }

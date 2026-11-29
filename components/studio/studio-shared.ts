@@ -26,6 +26,15 @@ export interface ChatMessage {
   contextAds?: { id: string; name: string; thumbnailUrl?: string }[]
   /** Failure reason for an assistant turn — renders an inline error bubble. */
   error?: string
+  /** Persisted like/dislike for an assistant turn — restored on chat reopen. */
+  feedback?: "like" | "dislike" | null
+}
+
+// Stable per-creative key for the like/dislike state. Uses the History
+// creativeId (unique per generation, survives a reopen) so feedback stays
+// independent per image AND restores correctly. Falls back to the message id.
+export function feedbackKey(m: { creativeId?: string; id: string }): string {
+  return m.creativeId || m.id
 }
 
 export type AttachmentKind = "image" | "video" | "doc" | "html" | "text" | "file"
@@ -51,7 +60,9 @@ export interface StudioAttachment {
 }
 
 // Multi-select generation types shown in the composer's "Generation" popover.
-export const GEN_TYPES = ["Image", "Video", "Carousel", "Story", "UGC"] as const
+// "Video" and "UGC" hidden per 2026-07-13 request (re-add here when needed):
+// export const GEN_TYPES = ["Image", "Video", "Carousel", "Story", "UGC"] as const
+export const GEN_TYPES = ["Image", "Carousel", "Story"] as const
 export type GenType = (typeof GEN_TYPES)[number]
 
 // Single-select style presets. "" === None.
@@ -111,6 +122,8 @@ export function buildChatMessagesFromTurns(turns: any[]): ChatMessage[] {
       result: resolvedResult,
       prompt: doc.prompt || "",
       creativeId: doc.creativeId,
+      // Restore the persisted like/dislike so it survives a History reopen.
+      feedback: doc.feedback ?? null,
     })
   })
   return messages

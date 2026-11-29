@@ -135,7 +135,7 @@ export default function GoogleAdsView({
             fetchOverview={fetchGoogleOverview}
             fetchAdsPage={fetchGoogleAdsPage}
             defaultTab={defaultTab}
-            headerControls={dataSourceToggle}
+            // headerControls={dataSourceToggle} — commented out per 2026-07-13 (Historical/Live toggle hidden)
             bodyOverride={realtimeBody}
             fourthTab={{
                 id: "keywords",

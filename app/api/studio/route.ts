@@ -18,6 +18,8 @@ import { runCreativeDirector } from '@/server/ai-studio/director';
 // text-overlay RE-ENABLED — image model generates visual base only, all text composited
 // in code with real fonts. Eliminates Gemini/OpenAI text rendering errors entirely.
 import { applyTextOverlay, extractOverlayConfig } from '@/server/ai-studio/text-overlay';
+import { pickStyleKit } from '@/server/ai-studio/style-kits';
+import { pickTrend, trendToPromptContext, refreshTrendsIfStale } from '@/server/ai-studio/trends';
 import { generateCrossPlatform, getAvailablePlatforms } from '@/server/ai-studio/crossplatform';
 import { generateImageOpenAI, editImageOpenAI, getLastOpenAIError } from '@/server/ai-studio/imagegen-openai';
 import { buildDocContext } from '@/server/ai-studio/doc-extract';
@@ -29,12 +31,12 @@ import { getFullBrandContext } from '@/server/ai-studio/adlibrary';
 import { getStoredAdContext } from '@/server/ai-studio/ad-library-db';
 import { enhanceImagePrompt } from '@/server/ai-studio/prompt-enhancer';
 import { buildBrandKnowledgeContext, getBrandLogo } from '@/server/ai-studio/brand-knowledge';
-import { applyBrandLogoOverlay, applyLogoOverlay } from '@/server/ai-studio/logo-overlay';
+import { applyBrandLogoOverlay, applyLogoOverlay, applyLogoTopCenter, applyZeroPayoutStamp, applyPremiumBrandFrame } from '@/server/ai-studio/logo-overlay';
 import { classifyPromptEngine } from '@/server/ai-studio/engine-router';
 import { generateTemplateVariations } from '@/server/ai-studio/template-pipeline';
 import { gateOverlayCopy, gateBriefCopy, gateImagePrompt, formatViolations, FIXED_DISCLAIMER, extractClaimTokens, APPROVED_BRAND_FACTS, activeOfferTexts } from '@/server/ai-studio/claim-gate';
 import { verifyCreative, verifierEnabled } from '@/server/ai-studio/creative-verifier';
-import { ACCENTS } from '@/server/ai-studio/brand-system';
+import { ACCENTS, parseBriefColors } from '@/server/ai-studio/brand-system';
 import { requireSession } from '@/server/api-auth';
 
 // ─── Text fidelity helpers — used to combat Gemini text-rendering errors ───
@@ -1062,6 +1064,13 @@ This is a CLEAN VERSION — the brand power comes from typography and layout mas
         const m = (userPrompt || '').match(/\b(gold|amber|orange|teal|white|cyan|green|purple|red|blue|magenta)\b/i);
         return m ? m[1].toLowerCase() : undefined;
       })();
+      // PROMPT-IS-SOURCE-OF-TRUTH: detect ANY colour the brief names (not just
+      // "accent"/"brand colour" phrasing) so a "Colours: purple and grey" line
+      // overrides the rotated kit's palette — both the composited accent and the
+      // AI plate background. Falls back to the named brand accent, else undefined
+      // (→ the kit rotation keeps control, the intended variety path).
+      const briefColors = parseBriefColors(userPrompt || '');
+      const accentOverride = briefColors.accentHex || (requestedAccent ? ACCENTS[requestedAccent] : undefined);
 
       // ── AUTO-ROUTER: Design Engine (procedural, zero-typo) vs AI Image ──
       // A deterministic classifier (server/ai-studio/engine-router) picks the lane.
@@ -1236,6 +1245,13 @@ This is a CLEAN VERSION — the brand power comes from typography and layout mas
           const QA_RETRY_BUDGET_S = 240;  // no QA retries after this
           const QA_SKIP_BUDGET_S = 430;   // no QA at all after this
           for (let vi = 0; vi < variations; vi++) {
+          // FRESH-IDEAS TREND LENS — keep the trend set current (best-effort daily
+          // web-search refresh; falls back to the curated base) and pick a DIFFERENT
+          // angle per variation so no two creatives recycle the same idea and each
+          // relates to what traders care about right now. See server/ai-studio/trends.ts.
+          await refreshTrendsIfStale().catch(() => {});
+          const trend = pickTrend(vi * 11 + rawPrompt.length + (promptVariantCount || 1) * 17);
+          console.log(`[Studio] Variation ${vi + 1}: trend angle "${trend.id}"`);
           // ── ALWAYS ENHANCE — called PER variation so the enhancer's family rotation
           //    yields a DISTINCT concept for each of the (up to 4) variations. ──
           const enhanced = await enhanceImagePrompt(rawPrompt + (qaNotes[vi] || ''), {
@@ -1244,6 +1260,8 @@ This is a CLEAN VERSION — the brand power comes from typography and layout mas
             logoWillBeComposited,
             logoPosition,
             directionHint: body.directionHint,
+            // A fresh, current industry angle woven into the concept (fresh-ideas engine).
+            trendContext: trendToPromptContext(trend),
             // The router classified this as a photographic SCENE → lock the literal
             // subject + action so the enhancer can't swap the person for a
             // receipt/screen concept (live failure: "First Payout Invoice").
@@ -1252,18 +1270,89 @@ This is a CLEAN VERSION — the brand power comes from typography and layout mas
               : undefined,
           });
           console.log(`[Studio] Variation ${vi + 1}/${variations}: concept "${enhanced.concept || '—'}"`);
+          // STYLE KIT — pick the typographic/colour/decoration personality for this
+          // variation (rotated so variants differ), feed its background mood to the
+          // plate prompt AND hand it to the overlay so plate + text agree.
+          // Brief-requestable type treatment: "meme" → the bold meme kit, a
+          // fintech/dashboard cue → the mono/geometric fintech kit; otherwise the
+          // usual rotation. Lets a user ask for a meme or a fintech look directly.
+          const kitPrefer = /\bmeme\b/i.test(rawPrompt)
+            ? 'meme-impact'
+            : /\b(fintech|dashboard|terminal|app ui|trading app|data[- ]?viz)\b/i.test(rawPrompt)
+              ? 'fintech-terminal'
+              : undefined;
+          const styleKit = pickStyleKit(vi * 7 + (promptVariantCount || 1) * 13 + rawPrompt.length, kitPrefer);
+          console.log(`[Studio] Variation ${vi + 1}: style kit "${styleKit.id}"`);
+          // PREMIUM 3D MODE — the agency-grade "designed poster" look (signpost / 90%
+          // / shield): the image model renders the WHOLE creative (integrated text,
+          // gradient hero figure, 3D hero, product lighting) in one shot; we then
+          // composite ONLY the real logo on the reserved top strip.
+          const premium3d = body.premium3d === true
+            || /\b(premium\s*3d|3d\s*design|3d\s*creative|designed\s*poster|make\s*it\s*3d)\b/i.test(rawPrompt);
           let directResult: any = null;
 
+          if (premium3d && !refImage) {
+            // Baked text ⇒ gate the PROMPT so no unsourced figure goes in (baked text
+            // can't be post-verified). The enhancer supplies the copy + hero concept.
+            const ov = enhanced.overlay || {};
+            const heroDesc = (enhanced.visualPrompt && enhanced.visualPrompt.length > 40) ? enhanced.visualPrompt : enhanced.imagePrompt;
+            const palette = briefColors.platePhrase || 'a cohesive deep purple, black and white Hola Prime palette';
+            const headline = ov.headline || enhanced.headline || rawPrompt.slice(0, 60);
+            const sub = ov.subheadline || '';
+            const price = ov.price || '';
+            // When the headline IS the offer (e.g. "60% OFF", "2X CAPITAL", "FREE
+            // ENTRY"), it doubles as the visual hero — so instruct the model to draw
+            // it ONCE as the hero, not also as a separate tagline (fixes the repeated
+            // offer). A phrase headline ("Get Paid In An Hour") keeps the normal top
+            // headline + a separate object hero.
+            const isOfferHeadline = /(\d\s*%|%\s*off|\boff\b|\bfree\b|\d\s*x\b|\bsplit\b|\bbogo\b|\$\s*\d)/i.test(headline);
+            let p3d = [
+              `A premium, ultra-clean ${wantsSquare ? '1:1 square' : '4:5 vertical'} Instagram ad creative for a funded-trader proprietary-trading firm "Hola Prime". Professional ad-agency quality, cinematic 3D product render, sharp perfectly-legible correctly-spelled text.`,
+              `PALETTE (apply to the WHOLE creative INCLUDING the hero object — do not introduce other bright colours): ${palette}. Deep near-black charcoal background with a subtle gradient and faint dark geometric texture.`,
+              `LAYOUT: keep the TOP-LEFT and TOP-RIGHT corners clear (a logo and a small badge are composited there afterwards), and keep a clean empty dark strip across the very BOTTOM of the canvas (a legal disclaimer line is composited there afterwards). Put NO logo, NO wordmark, NO website URL and NO extra text in those reserved areas.`,
+              isOfferHeadline
+                ? `THE OFFER "${headline}" is the single giant HERO element — render it EXACTLY ONCE, large, bold and 3D, dominating the creative. Do NOT also render it as a smaller tagline, sign or anywhere else — it appears one time only.`
+                : `HEADLINE (bold clean white modern sans-serif, tight tracking, upper-middle, clear of the top corners): "${headline}".`,
+              sub ? `Smaller light-grey subheadline directly below: "${sub}".` : '',
+              (!isOfferHeadline && price) ? `Render the key figure "${price}" as a MASSIVE glossy hero number with a violet-to-white gradient and 3D depth and glow.` : '',
+              `${isOfferHeadline ? 'SUPPORTING ART' : 'HERO'} (premium 3D, clearly lit so it pops off the dark background): ${heroDesc}.`,
+              `Render EVERY specific object, label, text and colour the brief asks for, faithfully and exactly as described: """${rawPrompt}""".`,
+              `TEXT DISCIPLINE: render every distinct line of text EXACTLY ONCE — never repeat the offer, the headline, or any word anywhere in the creative. No garbled or misspelled letters.`,
+              `Do NOT render any website URL, watermark, disclaimer or fine print anywhere — those are added afterwards.`,
+              `Style: premium fintech, high contrast, cinematic lighting, immaculately crisp legible typography, real 3D render — clean and expensive.`,
+            ].filter(Boolean).join(' ');
+            const gp = gateImagePrompt(p3d, rawPrompt);
+            p3d = gp.text;
+            if (gp.violations.length) console.warn(`[ClaimGate] premium-3d prompt: ${formatViolations(gp.violations)}`);
+            console.log(`[Studio] Variation ${vi + 1}: ⚡ PREMIUM 3D one-shot (${p3d.length} chars) — baked text, gate applied pre-prompt`);
+            directResult = await generateImageOpenAI({ prompt: p3d, size: aiSize, quality: 'high', output_format: 'png' });
+          }
+
           if (refImage) {
-            // Use a CONCISE transform instruction (not the full from-scratch
-            // concept) so the model refreshes the reference cleanly instead of
-            // cramming a whole new ad on top (which causes overlapping/duplicate text).
-            let editPrompt = [
+            // Two reference modes:
+            //  · editExact (chat follow-up "change 90 to 80"): the frontend wrapped
+            //    the user's change in a strict reproduce-exactly directive — pass it
+            //    VERBATIM. The transform wrapper + enhancer headline would rewrite
+            //    copy that must stay identical (live failure: whole concept changed).
+            //  · default remix: CONCISE transform instruction (not the full
+            //    from-scratch concept) so the model refreshes the reference cleanly
+            //    instead of cramming a whole new ad on top.
+            const editExact = body.editExact === true;
+            // The reference is a FINISHED creative with brand furniture baked in
+            // (logo, badges, disclaimer). Without this clearance the model re-draws
+            // ghost approximations of them (the "old stale logo" complaint) and the
+            // fresh composite lands ON TOP — double logos, garbled fine print.
+            // Applies to BOTH reference lanes (edit + remix); the real furniture is
+            // composited afterwards by applyPremiumBrandFrame (background-aware).
+            const FURNITURE_CLEARANCE =
+              ' BRAND FURNITURE — CRITICAL: the reference image may contain a brand logo in the TOP-LEFT corner, a "#WeAreTraders" pill in the TOP-RIGHT corner, a Trustpilot rating in the BOTTOM-LEFT, review marks in the BOTTOM-RIGHT, and a tiny legal fine-print line across the very BOTTOM. Do NOT reproduce ANY of these — render every one of those areas as clean, empty background that matches the surrounding design. No logo, no badges, no watermark, no fine print anywhere. ALSO keep the bottom 12% of the canvas completely free of content — no text, no buttons, no characters, no key elements there — a solid brand bar with the badges and legal line is composited across that strip afterwards. Place the CTA button and every text element clearly ABOVE that reserved bottom strip (finish all content by 85% of the canvas height).';
+            let editPrompt = editExact ? rawPrompt + FURNITURE_CLEARANCE : [
               `Transform this advertisement into a new version. NEW MESSAGE: ${rawPrompt}.`,
               enhanced.headline ? `Headline reads: "${enhanced.headline}".` : '',
-              `Keep the reference image's overall composition, lighting and premium dark style; refresh the text to match the new message.`,
-              `The CTA button must read "${enhanced.cta || 'Buy Challenge'}". Keep "#WeAreTraders" top-right and a tiny legal disclaimer at the very bottom. Leave the top-left corner clear with NO logo.`,
+              `Keep the reference image's overall composition, lighting and style; refresh the text to match the new message.`,
+              `The CTA button must read "${enhanced.cta || 'Buy Challenge'}".`,
               `CRITICAL: render every piece of text exactly ONCE — crisp, clean and readable. NO duplicated words, NO overlapping or stacked text, NO garbled letters.`,
+              FURNITURE_CLEARANCE,
             ].filter(Boolean).join(' ');
             // Reference edits BAKE text into pixels — gate the prompt pre-model.
             {
@@ -1286,11 +1375,32 @@ This is a CLEAN VERSION — the brand power comes from typography and layout mas
             // Text-to-image. Clean-text uses the TEXT-FREE plate (so composited text
             // doesn't collide); concept mode uses the full concept prompt. Force a
             // dark plate so the white composited text always has contrast.
-            const DARK_PLATE = 'The background MUST be a deep, near-black premium dark scene (almost pure black, #000000–#0A0A0F, with only subtle dark gradients or faint neon glow). NEVER light, white, pale, grey, or pastel. ';
+            // When the brief NAMES a colour we honour it (prompt is source of
+            // truth): relax the strict "near-black, never grey" clause to a
+            // "deep & moody" one so the requested hue (e.g. purple/charcoal) can
+            // actually show, while still staying dark enough for white text.
+            const hasBriefColor = !refImage && cleanText && !!briefColors.platePhrase;
+            const DARK_PLATE = hasBriefColor
+              ? 'The background MUST be a deep, premium, moody dark scene (rich and dark, never light/pale/washed-out) so white text stays legible. '
+              : 'The background MUST be a deep, near-black premium dark scene (almost pure black, #000000–#0A0A0F, with only subtle dark gradients or faint neon glow). NEVER light, white, pale, grey, or pastel. ';
+            // The style kit's background mood steers the plate so it matches the
+            // overlay's personality (orbs kit → orb background, etc.) — BUT only
+            // when the brief did NOT name its own palette; an explicit colour
+            // request overrides the kit mood so the two don't fight.
+            const kitMood = (!refImage && cleanText && !hasBriefColor) ? ` BACKGROUND MOOD (match this): ${styleKit.plateMood}.` : '';
+            const colorDirective = hasBriefColor ? ` COLOUR PALETTE (HIGHEST PRIORITY — the user explicitly requested this): ${briefColors.platePhrase}.` : '';
+            // HERO LIGHTING — the plate stays premium-dark, but the focal subject
+            // must be CLEARLY LIT and pop (a live render came back murky: the
+            // trader was lost in near-black → weak engagement). Strong key + rim
+            // light separates the hero from the background so the creative reads
+            // instantly in a feed.
+            const HERO_LIGHTING = (!refImage && cleanText)
+              ? ' HERO LIGHTING (critical for scroll-stopping impact): the main subject/hero must be CLEARLY LIT and vivid — a strong directional key light plus a bright rim/edge light separating it from the dark background. The focal point is well-exposed and eye-catching, never lost in shadow or muddy; only the surrounding background stays deep and dark. High subject-to-background contrast.'
+              : '';
             let genPrompt = (!refImage && cleanText)
               ? DARK_PLATE + VISUAL_ONLY_DIRECTIVE + (enhanced.visualPrompt && enhanced.visualPrompt.length > 40
                   ? enhanced.visualPrompt
-                  : enhanced.imagePrompt)
+                  : enhanced.imagePrompt) + kitMood + colorDirective + HERO_LIGHTING
               : enhanced.imagePrompt;
             // Integrated mode (cleanText off): the concept prompt's text gets BAKED
             // into pixels — gate the prose so the model never sees an unsourced claim.
@@ -1319,7 +1429,43 @@ This is a CLEAN VERSION — the brand power comes from typography and layout mas
           // (live bug: verifier expected strings the gate had stripped).
           let compositedCopy: any = null;
 
-          if (!refImage && cleanText) {
+          // Brand frame in CODE (never baked): logo top-left, #WeAreTraders
+          // top-right, Trustpilot (BL) + Deloitte (BR) badges, and the EXACT
+          // disclaimer line along the bottom (replaces the model's watermark so
+          // the legal line is always correct). Text per Hola Prime 2026-07-08.
+          const BRAND_DISCLAIMER = 'HOLA PRIME HAS CONSISTENTLY DELIVERED PAYOUTS IN UNDER 1 HOUR ON AVERAGE SINCE ITS LAUNCH. HOLA PRIME PROVIDES DEMO ACCOUNTS WITH FICTITIOUS FUNDS FOR SIMULATED TRADING ONLY. CLIENTS MAY EARN MONETARY REWARDS BASED ON THEIR PERFORMANCE THROUGH SUCH DEMO HOLA PRIME ACCOUNT.';
+
+          if (premium3d && !refImage) {
+            // ── Premium 3D: the model already rendered the full designed creative
+            //    (text + hero) with a clean top strip — drop the REAL logo on top,
+            //    and the Zero Payout Denial trust stamp WHERE IT FITS (payout/trust
+            //    themes only, not every creative). ──
+            try {
+              finalImageUrl = await applyPremiumBrandFrame(finalImageUrl, BRAND_DISCLAIMER);
+              const trustText = (rawPrompt + ' ' + (enhanced.overlay?.headline || enhanced.headline || '')).toLowerCase();
+              const wantsStamp = body.stamp === true
+                || /\b(zero\s*payout|payout\s*denial|no\s*denial|payout|denial|withdraw|get\s*paid|guaranteed?)\b/.test(trustText);
+              if (wantsStamp) {
+                finalImageUrl = await applyZeroPayoutStamp(finalImageUrl);
+              }
+              console.log(`[Studio] ✓ Premium 3D creative — logo${wantsStamp ? ' + Zero Payout Denial stamp' : ''} composited`);
+            } catch (logoErr: any) {
+              console.warn('[Studio] Premium-3D overlay failed (non-blocking):', logoErr.message);
+            }
+          } else if (refImage) {
+            // ── ALL reference results (surgical edits AND style remixes): the
+            //    edit prompt clears the reference's baked furniture zones, then
+            //    the REAL, latest brand assets are composited fresh — background-
+            //    aware (black wordmark + dark ink on light plates like the comic
+            //    style; white on dark). Ends the "old stale logo" reproductions
+            //    and the garbled model-drawn disclaimers (2026-07-13). ──
+            try {
+              finalImageUrl = await applyPremiumBrandFrame(finalImageUrl, BRAND_DISCLAIMER);
+              console.log('[Studio] ✓ reference result — fresh brand frame composited (background-aware, latest assets)');
+            } catch (logoErr: any) {
+              console.warn('[Studio] reference frame composite failed (non-blocking):', logoErr.message);
+            }
+          } else if (!refImage && cleanText) {
             // ── Zero-typo path: composite perfect, real-font text in code ──
             try {
               // ── COMPLIANCE GATE: strip any figure/%/price/timeframe/guarantee the
@@ -1380,13 +1526,14 @@ This is a CLEAN VERSION — the brand power comes from typography and layout mas
                 promoCode: ov.promoCode,
                 // Brief-named brand accent ("gold accent") — live QA fail: the AI
                 // lane previously had no accent support at all.
-                accentColor: requestedAccent ? ACCENTS[requestedAccent] : undefined,
+                accentColor: accentOverride,
                 // Disclaimer is the FIXED approved legal text — never model-written.
                 disclaimer: FIXED_DISCLAIMER,
                 layout: 'standard',
                 darkBackground: true,
                 tagline: '#WeAreTraders', // renders as the "WE ARE TRADERS" pill badge
                 brandFrame: true, // Trustpilot bottom-left + Deloitte bottom-right (team methodology)
+                styleKit: styleKit.id, // fonts/colours/decoration personality (matches the plate mood)
                 // If we have the uploaded logo, suppress the compositor's bundled
                 // logo and composite the real (transparent) one below instead.
                 drawLogo: !hasBrandLogo,
@@ -1429,7 +1576,7 @@ This is a CLEAN VERSION — the brand power comes from typography and layout mas
           let verification: any = null;
           if (elapsedS() > QA_SKIP_BUDGET_S) {
             console.warn(`[Verifier] skipped — time budget exhausted (${Math.round(elapsedS())}s elapsed); shipping unverified rather than hitting the gateway timeout.`);
-          } else if (!refImage && cleanText && verifierEnabled()) {
+          } else if (!refImage && cleanText && !premium3d && verifierEnabled()) {
             try {
               // Expectations come from the GATED copy that was actually composited
               // ('#WeAreTraders' is the only fixed text the overlay always draws).

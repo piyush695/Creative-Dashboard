@@ -1,6 +1,7 @@
 "use client"
 
-import { useState } from "react"
+import { useState, useEffect, useCallback } from "react"
+import { format } from "date-fns"
 import {
     Sparkles,
     X,
@@ -16,8 +17,12 @@ import {
     Activity,
     Brain,
     ChevronDown,
-    ChevronRight
+    ChevronRight,
+    Loader2,
+    RefreshCw
 } from "lucide-react"
+import { DateRangePicker, type DateRange } from "@/components/ui/date-range-picker"
+import { Button } from "@/components/ui/button"
 import { AdData } from "@/lib/types"
 import { Card } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
@@ -996,7 +1001,123 @@ export default function MetaAdDetailView({
 }: MetaAdDetailViewProps) {
     const [activeTab, setActiveTab] = useState('summary')
 
+    // ── Realtime analyze-on-open + calendar-windowed re-analysis ──
+    const adId = ad?.adId
+    const [liveAnalysis, setLiveAnalysis] = useState<any>(null)
+    const [windowMetrics, setWindowMetrics] = useState<any>(null)
+    const [analyzing, setAnalyzing] = useState(false)
+    const [analyzeError, setAnalyzeError] = useState<string | null>(null)
+    const [dateRange, setDateRange] = useState<DateRange | undefined>(undefined)
+    const [fromCache, setFromCache] = useState(false)
+    // Per-window analysis cache: windowKey -> { analysis, windowMetrics }. Seeded
+    // from the doc's persisted windowAnalyses so recall is instant across sessions.
+    const [analysisCache, setAnalysisCache] = useState<Record<string, { analysis: any; windowMetrics: any }>>({})
+
+    // An ad counts as analyzed once the v2 analyzer has written its verdict.
+    const hasAnalysis = !!(ad && ((ad as any).verdictSummary || (ad as any).lenses || (ad as any).keyInsight))
+
+    const keyForRange = (range?: DateRange): string =>
+        range?.from && range?.to ? `${format(range.from, 'yyyy-MM-dd')}_${format(range.to, 'yyyy-MM-dd')}` : 'lifetime'
+
+    const runAnalysis = useCallback(async (range?: DateRange) => {
+        if (!adId) return
+        setAnalyzing(true)
+        setAnalyzeError(null)
+        setFromCache(false)
+        try {
+            const bodyObj: any = {}
+            if (range?.from && range?.to) {
+                bodyObj.since = format(range.from, 'yyyy-MM-dd')
+                bodyObj.until = format(range.to, 'yyyy-MM-dd')
+            }
+            const res = await fetch(`/api/realtime/ads/${adId}/reanalyze`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(bodyObj),
+            })
+            const data = await res.json()
+            if (!data?.success) throw new Error(data?.error || 'Analysis failed')
+            const analysis = data.data?.analysis || null
+            const wm = data.data?.windowMetrics || null
+            setLiveAnalysis(analysis)
+            setWindowMetrics(wm)
+            // Cache under the window key so switching back is instant + free.
+            const key = data.data?.windowKey || keyForRange(range)
+            setAnalysisCache((c) => ({ ...c, [key]: { analysis, windowMetrics: wm } }))
+            onReanalyzed?.()
+        } catch (e: any) {
+            setAnalyzeError(e?.message || 'Analysis failed')
+        } finally {
+            setAnalyzing(false)
+        }
+    }, [adId, onReanalyzed])
+
+    // Switch to a window: recall from cache instantly if we've analyzed it before,
+    // otherwise run a fresh analysis for that window.
+    const applyWindow = useCallback((range?: DateRange) => {
+        setDateRange(range)
+        setAnalyzeError(null)
+        const key = keyForRange(range)
+        if (key === 'lifetime') {
+            // Prefer a cached lifetime run (e.g. from auto-analyze-on-open, since the
+            // root doc isn't refetched mid-session); otherwise fall back to the base
+            // ad, whose root already carries the persisted lifetime analysis.
+            const cachedLife = analysisCache['lifetime']
+            if (cachedLife) { setLiveAnalysis(cachedLife.analysis); setWindowMetrics(cachedLife.windowMetrics); setFromCache(true) }
+            else { setLiveAnalysis(null); setWindowMetrics(null); setFromCache(false) }
+            return
+        }
+        const cached = analysisCache[key]
+        if (cached) {
+            setLiveAnalysis(cached.analysis); setWindowMetrics(cached.windowMetrics); setFromCache(true)
+            return
+        }
+        runAnalysis(range)
+    }, [analysisCache, runAnalysis])
+
+    // Reset per-ad live state + reseed the cache whenever a different ad opens.
+    useEffect(() => {
+        setLiveAnalysis(null)
+        setWindowMetrics(null)
+        setAnalyzeError(null)
+        setDateRange(undefined)
+        setFromCache(false)
+        // Seed the cache from persisted per-window analyses on the doc.
+        const persisted = (ad as any)?.windowAnalyses
+        if (persisted && typeof persisted === 'object') {
+            const seeded: Record<string, { analysis: any; windowMetrics: any }> = {}
+            for (const [k, v] of Object.entries(persisted as Record<string, any>)) {
+                if (v?.analysis) seeded[k] = { analysis: v.analysis, windowMetrics: v.windowMetrics || null }
+            }
+            setAnalysisCache(seeded)
+        } else {
+            setAnalysisCache({})
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [adId])
+
+    // Auto-analyze on open when the ad has never been analyzed, so the tabs
+    // populate themselves instead of showing blank panels.
+    useEffect(() => {
+        if (adId && !hasAnalysis && !analyzing && !liveAnalysis && !analyzeError) {
+            runAnalysis(undefined)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [adId, hasAnalysis])
+
     if (!ad) return null
+
+    // Merge freshly-computed analysis + windowed metrics over the base ad so all
+    // downstream tabs (which read `ad`) reflect the latest run without a refetch.
+    if (liveAnalysis || windowMetrics) {
+        const overlay: any = { ...(liveAnalysis || {}) }
+        if (windowMetrics) {
+            for (const k of ['spend', 'impressions', 'clicks', 'ctr', 'cpc', 'cpm', 'reach', 'frequency', 'roas']) {
+                if (windowMetrics[k] !== null && windowMetrics[k] !== undefined) overlay[k] = windowMetrics[k]
+            }
+        }
+        ad = { ...ad, ...overlay } as any
+    }
 
     const tabs = [
         { id: 'summary', label: 'Brief', icon: Sparkles, color: 'text-sky-500', bgColor: 'bg-sky-500/10' },
@@ -1096,6 +1217,56 @@ export default function MetaAdDetailView({
 
                 <div className="flex-1 overflow-y-auto overflow-x-hidden custom-scrollbar pr-2 lg:pr-6">
                     <div className="space-y-6 pb-10">
+                        {/* ── Realtime analysis toolbar: calendar window + analyze ── */}
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-3 flex-wrap">
+                            <div className="flex items-center gap-2">
+                                <span className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">Window</span>
+                                <DateRangePicker
+                                    value={dateRange}
+                                    onChange={(r) => applyWindow(r)}
+                                    align="start"
+                                    accent="#0ea5e9"
+                                />
+                            </div>
+                            <Button
+                                size="sm"
+                                onClick={() => runAnalysis(dateRange)}
+                                disabled={analyzing}
+                                className="h-9 gap-2 rounded-lg text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white"
+                            >
+                                {analyzing
+                                    ? <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Analyzing…</>
+                                    : <><RefreshCw className="h-3.5 w-3.5" /> {hasAnalysis || liveAnalysis ? 'Re-analyze' : 'Analyze'}</>}
+                            </Button>
+                            {dateRange?.from && dateRange?.to && (
+                                <span className="text-[10px] text-muted-foreground flex items-center gap-1.5">
+                                    {fromCache && <CheckCircle2 className="h-3 w-3 text-emerald-500" />}
+                                    {fromCache ? 'Saved analysis for ' : 'Metrics + analysis for '}
+                                    {format(dateRange.from, 'MMM d')} – {format(dateRange.to, 'MMM d, yyyy')}
+                                </span>
+                            )}
+                        </div>
+
+                        {/* Analyzing / error banner */}
+                        {analyzing && (
+                            <div className="flex items-center gap-3 rounded-xl border border-sky-500/20 bg-sky-500/5 px-4 py-3">
+                                <Loader2 className="h-4 w-4 animate-spin text-sky-500 shrink-0" />
+                                <div className="min-w-0">
+                                    <p className="text-xs font-bold text-foreground">Analyzing this creative…</p>
+                                    <p className="text-[10px] text-muted-foreground">Fetching live metrics and running the AI analyzer — this takes ~1–3 minutes. The tabs fill in automatically when it's done.</p>
+                                </div>
+                            </div>
+                        )}
+                        {analyzeError && !analyzing && (
+                            <div className="flex items-start gap-3 rounded-xl border border-red-500/20 bg-red-500/5 px-4 py-3">
+                                <AlertCircle className="h-4 w-4 text-red-500 shrink-0 mt-0.5" />
+                                <div className="min-w-0">
+                                    <p className="text-xs font-bold text-foreground">Analysis failed</p>
+                                    <p className="text-[10px] text-muted-foreground break-words">{analyzeError} — click Re-analyze to retry.</p>
+                                </div>
+                            </div>
+                        )}
+
                         {/* Global Sticky Header */}
                         <div className="sticky top-0 z-40 pb-3 pt-2 mb-4 lg:mb-6">
                             <div className="bg-white/90 dark:bg-[#09090b]/95 backdrop-blur-xl border border-border/50 dark:border-border shadow-sm rounded-xl p-3.5 md:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 sm:gap-4 transition-all duration-300 relative">
